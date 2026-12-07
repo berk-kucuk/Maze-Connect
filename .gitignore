@@ -22,3 +22,12 @@ Thumbs.db
 *.log
 *.bak
 *~
+
+# Python
+__pycache__/
+*.py[cod]
+
+# --- Build artifacts, caches and local files ---
+dist-pkg/
+*.pkg.tar.zst
+.env
