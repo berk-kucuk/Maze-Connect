@@ -4,6 +4,9 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
 #include <QTemporaryDir>
 
 #include "mazeconnect/core/KdeConnectBridge.h"
@@ -157,6 +160,10 @@ private slots:
     void offIsANoOpWhenNotInstalled();
     void nothingIsCalledWhileNotRunning();
 
+    void shellQuoteKeepsEveryArgumentLiteral();
+    void mergeKeepsTheUsersOwnCommands();
+    void mergeSurvivesBrokenJson();
+    void pluginConfigPathRefusesBadIds();
     void cleanup();
     void devicesAreRead();
     void anInvalidIdIsNeverUsed();
@@ -562,6 +569,61 @@ void TestKdeConnectBridge::theDaemonGoingAwayClearsTheList() {
     QVERIFY(bridge.devices().isEmpty());
     QString error;
     QVERIFY(!bridge.ping(QStringLiteral("_phone_1"), error));
+}
+
+void TestKdeConnectBridge::shellQuoteKeepsEveryArgumentLiteral() {
+    // KDE Connect runs the line through /bin/sh -c. Run it the same way and
+    // check that each argument came out exactly as written.
+    const QStringList argv{QStringLiteral("printf"), QStringLiteral("%s\\n"),
+                           QStringLiteral("a b; touch /tmp/x && echo $HOME `id`"),
+                           QStringLiteral("it's \"quoted\"")};
+    QProcess sh;
+    sh.start(QStringLiteral("/bin/sh"),
+             {QStringLiteral("-c"), KdeConnectBridge::shellQuote(argv)});
+    QVERIFY(sh.waitForFinished(5000));
+    QCOMPARE(QString::fromUtf8(sh.readAllStandardOutput()),
+             QStringLiteral("a b; touch /tmp/x && echo $HOME `id`\nit's \"quoted\"\n"));
+}
+
+void TestKdeConnectBridge::mergeKeepsTheUsersOwnCommands() {
+    const QByteArray theirs = R"({"abc":{"name":"Theirs","command":"echo hi"},)"
+                              R"("maze_old":{"name":"Stale","command":"'x'"}})";
+    const QByteArray merged = KdeConnectBridge::mergeRunCommands(
+        theirs, {{QStringLiteral("lock"), QStringLiteral("Lock"),
+                  {QStringLiteral("loginctl"), QStringLiteral("lock-session")}}});
+    const QJsonObject obj = QJsonDocument::fromJson(merged).object();
+    QCOMPARE(obj.size(), 2);
+    QCOMPARE(obj.value(QStringLiteral("abc")).toObject().value(QStringLiteral("command")).toString(),
+             QStringLiteral("echo hi"));
+    QVERIFY2(!obj.contains(QStringLiteral("maze_old")), "a command we no longer offer stayed");
+    const QJsonObject lock = obj.value(QStringLiteral("maze_lock")).toObject();
+    QCOMPARE(lock.value(QStringLiteral("name")).toString(), QStringLiteral("Lock"));
+    QCOMPARE(lock.value(QStringLiteral("command")).toString(),
+             QStringLiteral("'loginctl' 'lock-session'"));
+
+    // An empty list takes ours out and leaves theirs.
+    const QJsonObject cleared =
+        QJsonDocument::fromJson(KdeConnectBridge::mergeRunCommands(merged, {})).object();
+    QCOMPARE(cleared.keys(), QStringList{QStringLiteral("abc")});
+}
+
+void TestKdeConnectBridge::mergeSurvivesBrokenJson() {
+    const QJsonObject obj = QJsonDocument::fromJson(KdeConnectBridge::mergeRunCommands(
+        "{not json", {{QStringLiteral("a"), QString(), {QStringLiteral("/usr/bin/true")}}}))
+                                .object();
+    QCOMPARE(obj.keys(), QStringList{QStringLiteral("maze_a")});
+    QCOMPARE(obj.value(QStringLiteral("maze_a")).toObject().value(QStringLiteral("name")).toString(),
+             QStringLiteral("a"));
+}
+
+void TestKdeConnectBridge::pluginConfigPathRefusesBadIds() {
+    QVERIFY(KdeConnectBridge::pluginConfigPath(QStringLiteral("../x"),
+                                               QStringLiteral("kdeconnect_share")).isEmpty());
+    QVERIFY(KdeConnectBridge::pluginConfigPath(QStringLiteral("abc"),
+                                               QStringLiteral("../../evil")).isEmpty());
+    QVERIFY(KdeConnectBridge::pluginConfigPath(QStringLiteral("abc_123"),
+                                               QStringLiteral("kdeconnect_share"))
+                .endsWith(QStringLiteral("/kdeconnect/abc_123/kdeconnect_share/config")));
 }
 
 QTEST_GUILESS_MAIN(TestKdeConnectBridge)

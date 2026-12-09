@@ -91,6 +91,7 @@ bool DeviceStore::load() {
             device.approvalKey.clear();
             device.enabledCapabilities.setFlag(Capability::Approval, false);
         }
+        device.autoAcceptFiles = obj.value(QLatin1StringView("autoAcceptFiles")).toBool(false);
 
         // Capabilities this build has that the record has never heard of are
         // granted, like everything else is at pairing. The enabled set used
@@ -150,6 +151,9 @@ bool DeviceStore::save() const {
         if (!device.approvalKey.isEmpty()) {
             obj.insert(QLatin1StringView("approvalKey"),
                        QString::fromLatin1(device.approvalKey.toBase64()));
+        }
+        if (device.autoAcceptFiles) {
+            obj.insert(QLatin1StringView("autoAcceptFiles"), true);
         }
         array.append(obj);
     }
@@ -222,6 +226,36 @@ bool DeviceStore::add(const PairedDevice &device) {
     return save();
 }
 
+bool DeviceStore::fillInIdentity(const QByteArray &publicKey, const QString &deviceName,
+                                 const QString &deviceType, bool *changed) {
+    if (changed) {
+        *changed = false;
+    }
+    for (PairedDevice &device : m_devices) {
+        if (!constantTimeEquals(device.publicKey, publicKey)) {
+            continue;
+        }
+        bool dirty = false;
+        if (!deviceName.isEmpty() && device.deviceName == device.deviceId
+            && deviceName != device.deviceName) {
+            device.deviceName = deviceName;
+            dirty = true;
+        }
+        if (!deviceType.isEmpty() && device.deviceType.isEmpty()) {
+            device.deviceType = deviceType;
+            dirty = true;
+        }
+        if (!dirty) {
+            return true;
+        }
+        if (changed) {
+            *changed = true;
+        }
+        return save();
+    }
+    return true;
+}
+
 bool DeviceStore::update(const QByteArray &publicKey,
                          const QString &deviceName,
                          Capabilities enabledCapabilities) {
@@ -255,6 +289,20 @@ bool DeviceStore::setApprovalKey(const QByteArray &publicKey, const QByteArray &
         if (changed) {
             *changed = true;
         }
+        return save();
+    }
+    return false;
+}
+
+bool DeviceStore::setAutoAcceptFiles(const QByteArray &publicKey, bool enabled) {
+    for (PairedDevice &device : m_devices) {
+        if (!constantTimeEquals(device.publicKey, publicKey)) {
+            continue;
+        }
+        if (device.autoAcceptFiles == enabled) {
+            return true;
+        }
+        device.autoAcceptFiles = enabled;
         return save();
     }
     return false;

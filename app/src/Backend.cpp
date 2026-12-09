@@ -3,8 +3,11 @@
 #include "Autostart.h"
 #include "mazeconnect/core/Approval.h"
 #include "mazeconnect/core/Limits.h"
+#include "mazeconnect/core/PathSanitizer.h"
 
+#include <QBuffer>
 #include <QClipboard>
+#include <QImageReader>
 #include <QDesktopServices>
 #include <QMimeData>
 #include <QDateTime>
@@ -13,12 +16,16 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QHostInfo>
 #include <QNetworkInterface>
 #include <QProcess>
+#include <QDebug>
 #include <QSettings>
 #include <QUrl>
 
+#include <cmath>
 #include <pwd.h>
 #include <unistd.h>
 
@@ -87,6 +94,29 @@ Backend::Backend(QObject *parent) : QObject(parent), m_manager(dataDirectory()) 
             [this](const PendingFileOffer &offer) {
                 emit fileOffered(offer.deviceId, static_cast<int>(offer.transferId),
                                  offer.filename, offer.sizeBytes);
+                emit attentionRequested();
+            });
+    connect(&m_manager, &DeviceManager::pendingFileOffersChanged, this,
+            &Backend::pendingOffersChanged);
+    connect(&m_manager, &DeviceManager::fileAutoAccepted, this,
+            [this](const PendingFileOffer &offer) {
+                m_transfers.started(offer.transferId, offer.deviceId, deviceName(offer.deviceId),
+                                    offer.filename, offer.sizeBytes, true);
+            });
+    connect(&m_manager, &DeviceManager::fileOfferSent, this,
+            [this](const QString &deviceId, quint32 transferId, const QString &filename,
+                   qint64 total) {
+                m_transfers.started(transferId, deviceId, deviceName(deviceId), filename, total,
+                                    false, true);
+            });
+    connect(&m_manager, &DeviceManager::fileSendProgress, this,
+            [this](const QString &, quint32 transferId, qint64 sent, qint64 total) {
+                m_transfers.progressed(transferId, sent, total);
+            });
+    connect(&m_manager, &DeviceManager::fileSent, this,
+            [this](const QString &deviceId, quint32 transferId) {
+                m_transfers.finished(transferId, QString());
+                m_activity.append(ActivityLog::Transfer, tr("Sent a file"), deviceName(deviceId));
             });
     connect(&m_manager, &DeviceManager::securityAlert, this,
             [this](const QString &summary, const QString &detail) {
@@ -102,8 +132,88 @@ Backend::Backend(QObject *parent) : QObject(parent), m_manager(dataDirectory()) 
         // the next tick — a dashboard that fills in a minute after the phone
         // connects looks broken for that minute.
         m_manager.requestPhoneStatus(deviceId);
+        if (m_manager.deviceTypeOf(deviceId) == QLatin1StringView("desktop")) {
+            refreshComputer(deviceId);
+        }
         emit phonesChanged();
+        emit computersChanged();
     });
+    connect(&m_manager, &DeviceManager::statusReportReceived, this,
+            [this](const QString &deviceId, const QJsonObject &snapshot, const QString &error) {
+                ComputerState &state = m_computerStates[deviceId];
+                if (!error.isEmpty()) {
+                    state.error = error;
+                } else {
+                    // An empty snapshot means "unchanged": keep the last one.
+                    if (!snapshot.isEmpty()) {
+                        state.status = sanitizeComputerStatus(snapshot);
+                    }
+                    state.error.clear();
+                    state.updatedMs = QDateTime::currentMSecsSinceEpoch();
+                }
+                emit computersChanged();
+            });
+    connect(&m_manager, &DeviceManager::remoteCommandsReceived, this,
+            [this](const QString &deviceId, const QVariantList &commands, const QString &error) {
+                ComputerState &state = m_computerStates[deviceId];
+                state.commands = commands;
+                state.commandsError = error;
+                emit computersChanged();
+            });
+    connect(&m_manager, &DeviceManager::remoteCommandFinished, this,
+            [this](const QString &deviceId, quint32, const QString &commandId, int exitCode,
+                   const QString &output, const QString &error) {
+                m_computerStates[deviceId].running.removeAll(commandId);
+                m_activity.append(ActivityLog::Info,
+                                  error.isEmpty() ? tr("Ran %1 on %2").arg(commandId, deviceName(deviceId))
+                                                  : tr("%1 refused %2").arg(deviceName(deviceId), commandId),
+                                  error.isEmpty() ? tr("exit %1").arg(exitCode) : error);
+                emit remoteCommandFinished(deviceId, commandId, exitCode, output, error);
+                emit computersChanged();
+            });
+    connect(&m_manager, &DeviceManager::remoteMediaReceived, this,
+            [this](const QString &deviceId, const QVariantMap &media) {
+                // A cover arrives once, then only its key: keep the picture
+                // and hand QML a data URL for each player that has one.
+                QVariantMap shown = media;
+                QVariantList players = media.value(QStringLiteral("players")).toList();
+                for (QVariant &value : players) {
+                    QVariantMap player = value.toMap();
+                    const QString key = player.value(QStringLiteral("artKey")).toString().left(64);
+                    const QString art = player.take(QStringLiteral("artwork")).toString();
+                    if (!key.isEmpty()) {
+                        const QString cacheKey = deviceId + QChar(0x1F) + key;
+                        if (!art.isEmpty() && art.size() <= 400 * 1024) {
+                            const QByteArray jpeg = QByteArray::fromBase64(
+                                art.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+                            QBuffer buffer;
+                            buffer.setData(jpeg);
+                            buffer.open(QIODevice::ReadOnly);
+                            QImageReader reader(&buffer, "jpeg");
+                            const QSize size = reader.size();
+                            if (jpeg.startsWith("\xFF\xD8") && size.isValid()
+                                && size.width() <= 1024 && size.height() <= 1024) {
+                                if (m_mediaArt.size() >= 16) {
+                                    m_mediaArt.clear();
+                                }
+                                m_mediaArt.insert(cacheKey, QStringLiteral("data:image/jpeg;base64,")
+                                                                + QString::fromLatin1(jpeg.toBase64()));
+                            }
+                        }
+                        player.insert(QStringLiteral("artSource"), m_mediaArt.value(cacheKey));
+                    }
+                    value = player;
+                }
+                shown.insert(QStringLiteral("players"), players);
+                m_computerStates[deviceId].media = shown;
+                emit computersChanged();
+            });
+    connect(&m_manager, &DeviceManager::remoteFolderListed, this, &Backend::remoteFolderListed);
+    connect(&m_manager, &DeviceManager::remoteFetchFailed, this,
+            [this](const QString &deviceId, const QString &path, const QString &error) {
+                setStatus(tr("%1 did not send %2: %3")
+                              .arg(deviceName(deviceId), QFileInfo(path).fileName(), error));
+            });
     connect(&m_manager, &DeviceManager::findPhoneAnswered, this,
             [this](const QString &deviceId, bool ringing, const QString &error) {
                 PhoneState &phone = m_phoneStates[deviceId];
@@ -292,6 +402,7 @@ Backend::Backend(QObject *parent) : QObject(parent), m_manager(dataDirectory()) 
     // ---- Activity + transfer bookkeeping --------------------------------
     connect(&m_manager, &DeviceManager::deviceListChanged, this, &Backend::devicesChanged);
     connect(&m_manager, &DeviceManager::deviceListChanged, this, &Backend::phonesChanged);
+    connect(&m_manager, &DeviceManager::deviceListChanged, this, &Backend::computersChanged);
     connect(&m_manager, &DeviceManager::deviceConnected, this,
             [this](const QString &deviceId) {
                 m_activity.append(ActivityLog::Info, tr("Connected"), deviceName(deviceId));
@@ -309,11 +420,13 @@ Backend::Backend(QObject *parent) : QObject(parent), m_manager(dataDirectory()) 
                 }
                 emit devicesChanged();
                 emit phonesChanged();
+                emit computersChanged();
             });
     connect(&m_manager, &DeviceManager::fileOffered, this,
             [this](const PendingFileOffer &offer) {
-                m_transfers.started(offer.transferId, deviceName(offer.deviceId),
-                                    offer.filename, offer.sizeBytes, true);
+                m_transfers.started(offer.transferId, offer.deviceId,
+                                    deviceName(offer.deviceId), offer.filename, offer.sizeBytes,
+                                    true, true);
             });
     connect(&m_manager, &DeviceManager::fileProgress, this,
             [this](const QString &, quint32 transferId, qint64 received, qint64 total) {
@@ -398,7 +511,9 @@ bool Backend::start() {
 
     // KDE Connect compatibility: only watched here — nothing is started or
     // stopped until the switch in Settings is pressed.
-    connect(&m_kdeConnect, &KdeConnectBridge::changed, this, &Backend::kdeConnectChanged);
+    m_kdeCommandDevices =
+        QSettings().value(QStringLiteral("kdeConnect/commandDevices")).toStringList();
+    connect(&m_kdeConnect, &KdeConnectBridge::changed, this, &Backend::onKdeConnectChanged);
     m_kdeConnect.ensureStarted();
     return true;
 }
@@ -547,12 +662,141 @@ void Backend::unpair(const QString &deviceId) {
 
 
 void Backend::sendFile(const QString &deviceId, const QString &fileUrl) {
-    const QString path = QUrl(fileUrl).isLocalFile() ? QUrl(fileUrl).toLocalFile() : fileUrl;
-    if (m_manager.sendFile(deviceId, path)) {
-        setStatus(tr("Waiting for the other device to accept."));
-    } else {
-        setStatus(tr("Could not send that file."));
+    sendFiles(deviceId, {fileUrl});
+}
+
+void Backend::sendFiles(const QString &deviceId, const QVariantList &urls) {
+    if (isKdeDevice(deviceId)) {
+        kdeConnectSendFiles(deviceId, urls);
+        return;
     }
+    QStringList paths;
+    for (const QVariant &value : urls) {
+        const QUrl url = value.typeId() == QMetaType::QUrl ? value.toUrl()
+                                                           : QUrl(value.toString());
+        const QString path = url.isLocalFile() ? url.toLocalFile() : value.toString();
+        if (!path.isEmpty()) {
+            paths << path;
+        }
+    }
+    const int offered = m_manager.sendFiles(deviceId, paths);
+    if (offered == 0) {
+        setStatus(tr("Could not send that."));
+    } else if (offered == 1) {
+        setStatus(tr("Waiting for %1 to accept.").arg(deviceName(deviceId)));
+    } else {
+        setStatus(tr("%1 files offered — waiting for %2 to accept.")
+                      .arg(offered)
+                      .arg(deviceName(deviceId)));
+    }
+}
+
+QVariantList Backend::pendingOffers() const {
+    // One entry per batch (or lone file), in the order they arrived.
+    QVariantList groups;
+    QHash<QString, int> index;
+    for (const PendingFileOffer &offer : m_manager.pendingFileOffers()) {
+        const QString key = offer.batchId.isEmpty()
+            ? QStringLiteral("#%1").arg(offer.transferId)
+            : offer.deviceId + QChar(0x1F) + offer.batchId;
+        if (!index.contains(key)) {
+            QVariantMap group;
+            group.insert(QStringLiteral("deviceId"), offer.deviceId);
+            group.insert(QStringLiteral("deviceName"), deviceName(offer.deviceId));
+            group.insert(QStringLiteral("batchId"), offer.batchId);
+            group.insert(QStringLiteral("transferId"), static_cast<int>(offer.transferId));
+            group.insert(QStringLiteral("announcedCount"), offer.batchCount);
+            group.insert(QStringLiteral("announcedBytes"), static_cast<double>(offer.batchBytes));
+            group.insert(QStringLiteral("files"), QVariantList());
+            group.insert(QStringLiteral("totalBytes"), 0.0);
+            index.insert(key, static_cast<int>(groups.size()));
+            groups.append(group);
+        }
+        QVariantMap group = groups[index.value(key)].toMap();
+        QVariantList files = group.value(QStringLiteral("files")).toList();
+        QVariantMap file;
+        file.insert(QStringLiteral("transferId"), static_cast<int>(offer.transferId));
+        file.insert(QStringLiteral("name"), offer.relativeDir.isEmpty()
+                                                ? offer.filename
+                                                : offer.relativeDir + u'/' + offer.filename);
+        file.insert(QStringLiteral("size"), static_cast<double>(offer.sizeBytes));
+        files.append(file);
+        group.insert(QStringLiteral("files"), files);
+        group.insert(QStringLiteral("totalBytes"),
+                     group.value(QStringLiteral("totalBytes")).toDouble()
+                         + static_cast<double>(offer.sizeBytes));
+        groups[index.value(key)] = group;
+    }
+    return groups;
+}
+
+void Backend::respondToOfferGroup(const QString &deviceId, const QString &batchId,
+                                  int transferId, bool accept) {
+    QList<quint32> ids;
+    for (const PendingFileOffer &offer : m_manager.pendingFileOffers()) {
+        if (offer.deviceId == deviceId
+            && (batchId.isEmpty() ? offer.transferId == static_cast<quint32>(transferId)
+                                  : offer.batchId == batchId)) {
+            ids.append(offer.transferId);
+        }
+    }
+    if (batchId.isEmpty()) {
+        m_manager.respondToFileOffer(deviceId, static_cast<quint32>(transferId), accept);
+    } else {
+        m_manager.respondToFileBatch(deviceId, batchId, accept);
+    }
+    if (!accept) {
+        for (const quint32 id : std::as_const(ids)) {
+            m_transfers.failed(id, tr("declined"));
+        }
+    }
+}
+
+void Backend::respondToAllOffers(bool accept) {
+    const QVariantList groups = pendingOffers();
+    for (const QVariant &value : groups) {
+        const QVariantMap group = value.toMap();
+        respondToOfferGroup(group.value(QStringLiteral("deviceId")).toString(),
+                            group.value(QStringLiteral("batchId")).toString(),
+                            group.value(QStringLiteral("transferId")).toInt(), accept);
+    }
+}
+
+void Backend::cancelTransfer(int transferId) {
+    m_manager.cancelTransfer(static_cast<quint32>(transferId));
+}
+
+void Backend::setAutoAcceptFiles(const QString &deviceId, bool enabled) {
+    if (m_manager.setAutoAcceptFiles(deviceId, enabled)) {
+        setStatus(enabled ? tr("Files from %1 are now accepted without asking.")
+                                .arg(deviceName(deviceId))
+                          : tr("Files from %1 will ask again.").arg(deviceName(deviceId)));
+        emit phonesChanged();
+        emit computersChanged();
+    }
+}
+
+bool Backend::autoAcceptFiles(const QString &deviceId) const {
+    return m_manager.autoAcceptFiles(deviceId);
+}
+
+void Backend::openReceived(const QString &path) {
+    // Only what arrived in the inbox: QML passes back a path this class
+    // gave it, but nothing outside the inbox is opened on its word.
+    if (PathSanitizer::isWithinRoot(path, m_manager.inboxPath())) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    }
+}
+
+void Backend::showReceivedInFolder(const QString &path) {
+    if (PathSanitizer::isWithinRoot(path, m_manager.inboxPath())) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+    }
+}
+
+void Backend::openInbox() {
+    QDir().mkpath(m_manager.inboxPath());
+    QDesktopServices::openUrl(QUrl::fromLocalFile(m_manager.inboxPath()));
 }
 
 void Backend::setCapability(const QString &deviceId, const QString &capability, bool enabled) {
@@ -660,6 +904,7 @@ QVariantList Backend::phones() const {
                      m_manager.allows(device.deviceId, Capability::OpenOnPhone));
         entry.insert(QStringLiteral("canFiles"),
                      m_manager.allows(device.deviceId, Capability::FileTransfer));
+        entry.insert(QStringLiteral("autoAcceptFiles"), device.autoAcceptFiles);
         // The stored switch, not the link: shown and changeable while the
         // phone is away too.
         entry.insert(QStringLiteral("controlAllowed"),
@@ -720,9 +965,167 @@ void Backend::updatePhonePollInterval() {
 void Backend::refreshPhones() {
     for (const PairedDevice &device : m_manager.pairedDevices()) {
         if (m_manager.isConnected(device.deviceId)) {
-            m_manager.requestPhoneStatus(device.deviceId);
+            if (device.deviceType == QLatin1StringView("desktop")) {
+                m_manager.requestStatus(device.deviceId);
+            } else {
+                m_manager.requestPhoneStatus(device.deviceId);
+            }
         }
     }
+}
+
+QVariantMap Backend::sanitizeComputerStatus(const QJsonObject &snapshot) {
+    // The same bounds the phone applies: short strings, a few rows. A
+    // computer with one broken probe still shows the rest.
+    auto str = [](const QJsonValue &v, int max) { return v.toString().left(max); };
+    auto rows = [](const QJsonValue &v) {
+        QJsonArray out;
+        for (const QJsonValue &row : v.toArray()) {
+            if (out.size() >= 32) {
+                break;
+            }
+            out.append(row);
+        }
+        return out;
+    };
+    QVariantMap out;
+    out.insert(QStringLiteral("hostname"), str(snapshot.value(QLatin1StringView("hostname")), 64));
+    QVariantList metrics;
+    for (const QJsonValue &v : rows(snapshot.value(QLatin1StringView("metrics")))) {
+        const QJsonObject row = v.toObject();
+        const QString label = str(row.value(QLatin1StringView("label")), 64);
+        if (label.isEmpty()) {
+            continue;
+        }
+        double percent = row.value(QLatin1StringView("percent")).toDouble();
+        percent = std::isnan(percent) ? 0 : qBound(0.0, percent, 100.0);
+        metrics.append(QVariantMap{
+            {QStringLiteral("key"), str(row.value(QLatin1StringView("key")), 64)},
+            {QStringLiteral("label"), label},
+            {QStringLiteral("percent"), percent},
+            {QStringLiteral("detail"), str(row.value(QLatin1StringView("detail")), 120)},
+        });
+    }
+    out.insert(QStringLiteral("metrics"), metrics);
+    QStringList facts;
+    for (const QJsonValue &v : rows(snapshot.value(QLatin1StringView("facts")))) {
+        const QString value = str(v.toObject().value(QLatin1StringView("value")), 120);
+        if (!value.isEmpty()) {
+            facts << value;
+        }
+    }
+    out.insert(QStringLiteral("facts"), facts);
+    QVariantList network;
+    for (const QJsonValue &v : rows(snapshot.value(QLatin1StringView("network")))) {
+        const QJsonObject row = v.toObject();
+        const QString label = str(row.value(QLatin1StringView("label")), 64);
+        if (!label.isEmpty()) {
+            network.append(QVariantMap{
+                {QStringLiteral("label"), label},
+                {QStringLiteral("value"), str(row.value(QLatin1StringView("value")), 120)},
+            });
+        }
+    }
+    out.insert(QStringLiteral("network"), network);
+    return out;
+}
+
+QVariantList Backend::computers() const {
+    QVariantList list;
+    for (const PairedDevice &device : m_manager.pairedDevices()) {
+        if (device.deviceType != QLatin1StringView("desktop")) {
+            continue;
+        }
+        const ComputerState state = m_computerStates.value(device.deviceId);
+        const QString id = device.deviceId;
+        QVariantMap entry;
+        entry.insert(QStringLiteral("deviceId"), id);
+        entry.insert(QStringLiteral("name"), device.deviceName);
+        entry.insert(QStringLiteral("connected"), m_manager.isConnected(id));
+        entry.insert(QStringLiteral("status"), state.status);
+        entry.insert(QStringLiteral("error"), state.error);
+        entry.insert(QStringLiteral("updatedMs"), static_cast<double>(state.updatedMs));
+        entry.insert(QStringLiteral("commands"), state.commands);
+        entry.insert(QStringLiteral("commandsError"), state.commandsError);
+        entry.insert(QStringLiteral("running"), state.running);
+        entry.insert(QStringLiteral("media"), state.media);
+        // What it lets this computer do (its switches), and what this one
+        // lets it do (ours).
+        entry.insert(QStringLiteral("canStatus"), m_manager.peerOffers(id, Capability::SystemStatus));
+        entry.insert(QStringLiteral("canCommands"), m_manager.peerOffers(id, Capability::Commands));
+        entry.insert(QStringLiteral("canMedia"), m_manager.peerOffers(id, Capability::Media));
+        entry.insert(QStringLiteral("canFolder"),
+                     m_manager.peerOffers(id, Capability::SharedFolder)
+                         && m_manager.allows(id, Capability::FileTransfer));
+        entry.insert(QStringLiteral("canFiles"), m_manager.allows(id, Capability::FileTransfer));
+        entry.insert(QStringLiteral("canClipboard"),
+                     m_manager.allows(id, Capability::ClipboardSync));
+        entry.insert(QStringLiteral("autoAcceptFiles"), device.autoAcceptFiles);
+        list.append(entry);
+    }
+    return list;
+}
+
+void Backend::refreshComputers() {
+    for (const PairedDevice &device : m_manager.pairedDevices()) {
+        if (device.deviceType == QLatin1StringView("desktop")
+            && m_manager.isConnected(device.deviceId)) {
+            refreshComputer(device.deviceId);
+        }
+    }
+}
+
+void Backend::refreshComputer(const QString &deviceId) {
+    m_manager.requestStatus(deviceId);
+    m_manager.requestRemoteCommands(deviceId);
+}
+
+void Backend::requestRemoteCommands(const QString &deviceId) {
+    m_manager.requestRemoteCommands(deviceId);
+}
+
+void Backend::runRemoteCommand(const QString &deviceId, const QString &commandId) {
+    if (m_manager.runRemoteCommand(deviceId, commandId) == 0) {
+        setStatus(tr("Could not ask %1.").arg(deviceName(deviceId)));
+        return;
+    }
+    m_computerStates[deviceId].running.append(commandId);
+    emit computersChanged();
+}
+
+void Backend::watchRemoteMedia(const QString &deviceId, bool watch) {
+    m_manager.requestRemoteMedia(deviceId, watch);
+}
+
+void Backend::remoteMediaCommand(const QString &deviceId, const QString &player,
+                                 const QString &action, double value) {
+    m_manager.sendRemoteMediaCommand(deviceId, player, action, static_cast<qint64>(value));
+}
+
+void Backend::listRemoteFolder(const QString &deviceId, const QString &path) {
+    if (m_manager.listRemoteFolder(deviceId, path) == 0) {
+        emit remoteFolderListed(deviceId, path, {}, tr("could not ask"));
+    }
+}
+
+void Backend::fetchRemoteFile(const QString &deviceId, const QString &path) {
+    if (m_manager.fetchRemoteFile(deviceId, path) == 0) {
+        setStatus(tr("Could not ask %1 for that file.").arg(deviceName(deviceId)));
+    } else {
+        setStatus(tr("Asked %1 for %2.").arg(deviceName(deviceId), QFileInfo(path).fileName()));
+    }
+}
+
+void Backend::pushClipboardTo(const QString &deviceId) {
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    if (mime == nullptr || !mime->hasText()
+        || mime->data(QStringLiteral("x-kde-passwordManagerHint")) == "secret") {
+        setStatus(tr("Nothing to send on the clipboard."));
+        return;
+    }
+    setStatus(m_manager.sendClipboardTo(deviceId, mime->text())
+                  ? tr("Clipboard sent to %1.").arg(deviceName(deviceId))
+                  : tr("%1 does not take the clipboard.").arg(deviceName(deviceId)));
 }
 
 void Backend::onPhoneStatus(const QString &deviceId, const QVariantMap &status,
@@ -953,6 +1356,12 @@ bool Backend::sendTextTo(const QString &deviceId, const QString &text) {
         setStatus(tr("Nothing to send."));
         return false;
     }
+    if (isKdeDevice(deviceId)) {
+        QString error;
+        const bool ok = m_kdeConnect.shareText(deviceId, trimmed, error);
+        reportKdeConnect(ok, tr("Text sent."), error);
+        return ok;
+    }
     if (trimmed.size() > limits::kMaxOpenTextChars) {
         setStatus(tr("That is too long to send — the limit is %1 characters.")
                       .arg(limits::kMaxOpenTextChars));
@@ -1051,6 +1460,7 @@ void Backend::refreshCommands() {
     m_commands = list;
     m_commandsError = runner->lastError();
     emit commandsChanged();
+    syncKdeCommands();
 }
 
 void Backend::runCommand(const QString &id) {
@@ -1270,10 +1680,9 @@ bool Backend::sendClipboardToPhone() {
 }
 
 void Backend::respondToFileOffer(const QString &deviceId, int transferId, bool accept) {
-    // The int only carries the id's bits through QML: a phone numbers its
-    // offers in the upper half of the 32-bit range, which reads negative
-    // here. The manager checks the id against offers it actually holds.
-    m_manager.respondToFileOffer(deviceId, static_cast<quint32>(transferId), accept);
+    // The int only carries the id's bits through QML. The manager checks the
+    // id against offers it actually holds.
+    respondToOfferGroup(deviceId, QString(), transferId, accept);
 }
 
 QString Backend::shortFingerprint(const QString &fingerprint) const {
@@ -1413,6 +1822,13 @@ QVariantMap Backend::kdeConnect() const {
 QVariantList Backend::kdeConnectDevices() const {
     QVariantList list;
     for (const KdeConnectDevice &d : m_kdeConnect.devices()) {
+        QVariantList plugins;
+        for (const QString &plugin : KdeConnectBridge::switchablePlugins()) {
+            plugins.append(QVariantMap{
+                {QStringLiteral("id"), plugin},
+                {QStringLiteral("on"), d.loadedPlugins.contains(plugin)},
+            });
+        }
         list.append(QVariantMap{
             {QStringLiteral("deviceId"), d.id},
             {QStringLiteral("name"), d.name},
@@ -1428,6 +1844,11 @@ QVariantList Backend::kdeConnectDevices() const {
             {QStringLiteral("canRing"), d.canRing},
             {QStringLiteral("canShare"), d.canShare},
             {QStringLiteral("canClipboard"), d.canClipboard},
+            {QStringLiteral("canRunCommand"), d.canRunCommand},
+            {QStringLiteral("networkType"), d.networkType},
+            {QStringLiteral("networkStrength"), d.networkStrength},
+            {QStringLiteral("plugins"), plugins},
+            {QStringLiteral("exportCommands"), m_kdeCommandDevices.contains(d.id)},
         });
     }
     return list;
@@ -1500,6 +1921,112 @@ void Backend::kdeConnectSendClipboard(const QString &deviceId) {
     QString error;
     const bool ok = m_kdeConnect.sendClipboard(deviceId, error);
     reportKdeConnect(ok, tr("Clipboard sent."), error);
+}
+
+bool Backend::isKdeDevice(const QString &deviceId) const {
+    for (const KdeConnectDevice &d : m_kdeConnect.devices()) {
+        if (d.id == deviceId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Backend::onKdeConnectChanged() {
+    // Files a KDE Connect phone shares go to the same inbox as everything
+    // else — unless the user already chose a folder in KDE Connect.
+    for (const KdeConnectDevice &d : m_kdeConnect.devices()) {
+        if (d.paired && !m_kdeInboxChecked.contains(d.id)) {
+            m_kdeInboxChecked.insert(d.id);
+            m_kdeConnect.adoptIncomingFolder(d.id, m_manager.inboxPath());
+            if (m_kdeCommandDevices.contains(d.id)) {
+                syncKdeCommands(d.id); // a device seen again gets the current list
+            }
+        }
+    }
+    emit kdeConnectChanged();
+}
+
+void Backend::kdeConnectSendFiles(const QString &deviceId, const QVariantList &urls) {
+    QStringList paths;
+    for (const QVariant &value : urls) {
+        const QUrl url = value.typeId() == QMetaType::QUrl ? value.toUrl()
+                                                           : QUrl(value.toString());
+        const QString path = url.isLocalFile() ? url.toLocalFile() : value.toString();
+        if (!path.isEmpty()) {
+            paths << path;
+        }
+    }
+    QString error;
+    const int sent = m_kdeConnect.shareFiles(deviceId, paths, error);
+    if (sent == 0) {
+        reportKdeConnect(false, QString(), error.isEmpty() ? tr("nothing to send") : error);
+    } else if (sent == 1) {
+        setStatus(tr("Sending through KDE Connect."));
+    } else {
+        setStatus(tr("Sending %1 files through KDE Connect.").arg(sent));
+    }
+}
+
+void Backend::kdeConnectSendText(const QString &deviceId, const QString &text) {
+    QString error;
+    const bool ok = m_kdeConnect.shareText(deviceId, text, error);
+    reportKdeConnect(ok, tr("Text sent."), error);
+}
+
+void Backend::kdeConnectSetPlugin(const QString &deviceId, const QString &plugin, bool enabled) {
+    QString error;
+    const bool ok = m_kdeConnect.setPluginEnabled(deviceId, plugin, enabled, error);
+    reportKdeConnect(ok, enabled ? tr("Turned on in KDE Connect.") : tr("Turned off in KDE Connect."),
+                     error);
+}
+
+void Backend::kdeConnectSetExportCommands(const QString &deviceId, bool enabled) {
+    if (!KdeConnectBridge::isValidDeviceId(deviceId)) {
+        return;
+    }
+    if (enabled && !m_kdeCommandDevices.contains(deviceId)) {
+        m_kdeCommandDevices.append(deviceId);
+    } else if (!enabled) {
+        m_kdeCommandDevices.removeAll(deviceId);
+    }
+    QSettings().setValue(QStringLiteral("kdeConnect/commandDevices"), m_kdeCommandDevices);
+    QString error;
+    bool ok = true;
+    if (enabled) {
+        syncKdeCommands(deviceId);
+    } else {
+        ok = m_kdeConnect.exportCommands(deviceId, {}, error);
+    }
+    reportKdeConnect(ok,
+                     enabled ? tr("Commands offered in the KDE Connect app.")
+                             : tr("Commands taken out of the KDE Connect app."),
+                     error);
+    emit kdeConnectChanged();
+}
+
+void Backend::syncKdeCommands(const QString &onlyDevice) {
+    if (m_kdeCommandDevices.isEmpty()) {
+        return;
+    }
+    // Only commands that need no second "yes": the KDE Connect app runs an
+    // entry the moment it is tapped, so one marked to confirm stays with
+    // the Maze Connect app.
+    QList<KdeExportedCommand> commands;
+    for (const Command &command : m_manager.commandRunner()->catalog()) {
+        if (!command.confirm && command.isValid()) {
+            commands.append({command.id, command.label, command.argv});
+        }
+    }
+    for (const QString &deviceId : std::as_const(m_kdeCommandDevices)) {
+        if (!onlyDevice.isEmpty() && deviceId != onlyDevice) {
+            continue;
+        }
+        QString error;
+        if (!m_kdeConnect.exportCommands(deviceId, commands, error)) {
+            qWarning() << "KDE Connect commands for" << deviceId << ":" << error;
+        }
+    }
 }
 
 void Backend::openKdeConnectSettings() {

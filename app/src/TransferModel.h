@@ -23,6 +23,8 @@ public:
         Running,
         Completed,
         Failed,
+        /// Offered, and not answered yet.
+        Waiting,
     };
     Q_ENUM(State)
 
@@ -36,6 +38,11 @@ public:
         StateRole,
         DetailRole,
         IncomingRole,
+        DeviceIdRole,
+        /// Bytes per second, smoothed; 0 when not moving.
+        SpeedRole,
+        /// Seconds left at the current speed; -1 when unknown.
+        EtaRole,
     };
 
     explicit TransferModel(QObject *parent = nullptr);
@@ -47,8 +54,9 @@ public:
     int count() const { return static_cast<int>(m_rows.size()); }
     int activeCount() const;
 
-    void started(quint32 transferId, const QString &deviceName, const QString &filename,
-                 qint64 totalBytes, bool incoming);
+    void started(quint32 transferId, const QString &deviceId, const QString &deviceName,
+                 const QString &filename, qint64 totalBytes, bool incoming,
+                 bool waiting = false);
     void progressed(quint32 transferId, qint64 received, qint64 total);
     void finished(quint32 transferId, const QString &path);
 
@@ -80,6 +88,10 @@ private:
         State state = Running;
         QString detail;
         bool incoming = true;
+        QString deviceId;
+        qint64 lastMs = 0;
+        qint64 lastBytes = 0;
+        double rate = 0;
     };
 
     int indexOf(quint32 transferId) const;

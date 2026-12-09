@@ -336,7 +336,7 @@ Item {
                         readonly property bool waiting: modelData.pairRequested
 
                         width: kdeColumn.width
-                        height: 86
+                        height: kdeCard.paired ? 86 + pluginFlow.height + 14 : 86
                         radius: Theme.radiusPill + 2
                         color: kdeHover.hovered ? Theme.pillHover : Theme.pill
                         Behavior on color { ColorAnimation { duration: 130 } }
@@ -347,7 +347,8 @@ Item {
                             id: kdeActions
                             anchors.right: parent.right
                             anchors.rightMargin: 14
-                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.top: parent.top
+                            anchors.topMargin: 24
                             spacing: 7
 
                             MazeButton {
@@ -467,6 +468,48 @@ Item {
                             font.family: Theme.fontMono
                             font.pixelSize: 10
                             elide: Text.ElideRight
+                        }
+
+                        // What the KDE Connect app may do here, one switch
+                        // per plugin. KDE Connect keeps the setting; a plugin
+                        // the phone does not support stays off.
+                        Flow {
+                            id: pluginFlow
+                            visible: kdeCard.paired
+                            anchors.left: parent.left
+                            anchors.leftMargin: 35
+                            anchors.right: parent.right
+                            anchors.rightMargin: 14
+                            anchors.top: parent.top
+                            anchors.topMargin: 84
+                            spacing: 6
+
+                            Repeater {
+                                model: kdeCard.paired ? (kdeCard.modelData.plugins || []) : []
+
+                                MazeButton {
+                                    required property var modelData
+                                    readonly property var labels: ({
+                                        kdeconnect_mpriscontrol: qsTr("Media"),
+                                        kdeconnect_mousepad: qsTr("Mouse & keyboard"),
+                                        kdeconnect_presenter: qsTr("Presenter"),
+                                        kdeconnect_lockdevice: qsTr("Lock this computer"),
+                                        kdeconnect_runcommand: qsTr("Run commands"),
+                                        kdeconnect_notifications: qsTr("Notifications"),
+                                        kdeconnect_clipboard: qsTr("Clipboard"),
+                                        kdeconnect_sftp: qsTr("Browse phone"),
+                                        kdeconnect_systemvolume: qsTr("Volume"),
+                                        kdeconnect_share: qsTr("Files")
+                                    })
+                                    text: (modelData.on ? "● " : "○ ")
+                                          + (labels[modelData.id] || modelData.id)
+                                    primary: modelData.on === true
+                                    enabled: kdeCard.reachable
+                                    onClicked: Backend.kdeConnectSetPlugin(kdeCard.modelData.deviceId,
+                                                                           modelData.id,
+                                                                           modelData.on !== true)
+                                }
+                            }
                         }
                     }
                 }

@@ -8,40 +8,90 @@ import MazeConnect.App
 Item {
     id: root
 
-    // Where "Send" goes: the first linked phone that takes files. The
-    // dashboard's phone cards still pick one explicitly when several are
-    // linked.
-    readonly property var target: {
-        for (const p of Backend.phones) {
+    // Everything linked that takes files: phones and computers alike.
+    readonly property var targets: {
+        const out = []
+        for (const p of Backend.phones)
             if (p.connected && p.canFiles === true)
-                return p
-        }
-        return null
+                out.push({ deviceId: p.deviceId, name: p.name })
+        for (const c of Backend.computers)
+            if (c.connected && c.canFiles === true)
+                out.push({ deviceId: c.deviceId, name: c.name })
+        // Through KDE Connect: files only — it does not send folders.
+        if (Backend.kdeConnect.enabled === true)
+            for (const k of Backend.kdeConnectDevices)
+                if (k.paired && k.reachable && k.canShare === true)
+                    out.push({ deviceId: k.deviceId, name: k.name, kde: true })
+        return out
+    }
+    property string chosenId: ""
+    // The chosen device while it is still linked, else the first one.
+    readonly property var target: {
+        for (const t of targets)
+            if (t.deviceId === chosenId)
+                return t
+        return targets.length > 0 ? targets[0] : null
+    }
+
+    function sendUrls(urls) {
+        if (!root.target || urls.length === 0)
+            return
+        const list = []
+        for (const u of urls)
+            list.push(u.toString())
+        Backend.sendFiles(root.target.deviceId, list)
     }
 
     FileDialog {
         id: fileDialog
         title: qsTr("Choose files to send")
         fileMode: FileDialog.OpenFiles
-        onAccepted: {
-            if (!root.target)
-                return
-            for (const url of selectedFiles)
-                Backend.sendFile(root.target.deviceId, url)
-        }
+        onAccepted: root.sendUrls(selectedFiles)
     }
 
-    // Files dropped anywhere on the page go the same way, each through the
-    // usual offer — the phone still asks before anything is written there.
+    FolderDialog {
+        id: folderDialog
+        title: qsTr("Choose a folder to send")
+        onAccepted: root.sendUrls([selectedFolder])
+    }
+
+    // Files and folders dropped anywhere on the page go as one batch — the
+    // other side is asked once, not once per file.
     DropArea {
+        id: drop
         anchors.fill: parent
         enabled: root.target !== null
         keys: ["text/uri-list"]
         onDropped: (event) => {
-            for (const url of event.urls)
-                Backend.sendFile(root.target.deviceId, url)
+            root.sendUrls(event.urls)
             event.acceptProposedAction()
         }
+        Rectangle {
+            anchors.fill: parent
+            visible: drop.containsDrag
+            radius: Theme.radiusPanel
+            color: Qt.rgba(1, 1, 1, 0.04)
+            border.width: 2
+            border.color: Theme.panelBorder
+            z: 10
+            Text {
+                anchors.centerIn: parent
+                text: root.target ? qsTr("Drop to send to %1").arg(root.target.name) : ""
+                color: Theme.text
+                font.family: Theme.fontSans
+                font.pixelSize: 18
+            }
+        }
+    }
+
+    function eta(seconds) {
+        if (seconds < 0)
+            return ""
+        if (seconds < 60)
+            return qsTr("%1 s left").arg(seconds)
+        if (seconds < 3600)
+            return qsTr("%1 min left").arg(Math.ceil(seconds / 60))
+        return qsTr("%1 h left").arg((seconds / 3600).toFixed(1))
     }
 
     function humanSize(bytes) {
@@ -70,10 +120,34 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 12
 
+            // Which device "Send" goes to, when more than one is linked.
+            Repeater {
+                model: root.targets.length > 1 ? root.targets : []
+                delegate: MazeButton {
+                    required property var modelData
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: modelData.name
+                    primary: root.target && root.target.deviceId === modelData.deviceId
+                    onClicked: root.chosenId = modelData.deviceId
+                }
+            }
+
             MazeButton {
-                text: root.target ? qsTr("Send to %1").arg(root.target.name) : qsTr("Send")
+                text: root.target ? qsTr("Files to %1").arg(root.target.name) : qsTr("Send files")
+                glyph: "↥"
                 enabled: root.target !== null
                 onClicked: fileDialog.open()
+            }
+
+            MazeButton {
+                text: qsTr("Folder")
+                enabled: root.target !== null && root.target.kde !== true
+                onClicked: folderDialog.open()
+            }
+
+            MazeButton {
+                text: qsTr("Open inbox")
+                onClicked: Backend.openInbox()
             }
 
             MazeButton {
@@ -114,8 +188,8 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
                 text: root.target
-                      ? qsTr("Send a file, or drop one here. Files you send or accept appear here while they move, and stay until you clear them.")
-                      : qsTr("Link a phone to send it files. Files you send or accept appear here while they move, and stay until you clear them.")
+                      ? qsTr("Send files or a whole folder, or drop them here — the other side is asked once for all of them. Files you send or accept appear here while they move, and stay until you clear them.")
+                      : qsTr("Link a phone or another computer to send it files. Files you send or accept appear here while they move, and stay until you clear them.")
                 color: Theme.dim
                 font.family: Theme.fontSans
                 font.pixelSize: 13
@@ -144,6 +218,8 @@ Item {
             required property int transferState
             required property string detail
             required property bool incoming
+            required property real speed
+            required property int eta
 
             width: ListView.view.width
             height: 74
@@ -153,7 +229,9 @@ Item {
             readonly property color stateColor:
                 item.transferState === 1 ? Theme.ok
               : item.transferState === 2 ? Theme.bad
+              : item.transferState === 3 ? Theme.dim
               : Theme.text
+            readonly property bool active: item.transferState === 0 || item.transferState === 3
 
             Row {
                 anchors.left: parent.left
@@ -176,21 +254,80 @@ Item {
                     font.family: Theme.fontSans
                     font.pixelSize: 13
                     elide: Text.ElideMiddle
-                    width: Math.min(implicitWidth, item.width - 300)
+                    width: Math.min(implicitWidth, item.width - 420)
                 }
             }
 
-            Text {
+            Row {
                 anchors.right: parent.right
-                anchors.rightMargin: 16
+                anchors.rightMargin: 12
                 anchors.top: parent.top
-                anchors.topMargin: 15
-                text: item.transferState === 1 ? qsTr("Done")
-                    : item.transferState === 2 ? qsTr("Failed")
-                    : root.humanSize(item.received) + " / " + root.humanSize(item.total)
-                color: item.stateColor
-                font.family: Theme.fontMono
-                font.pixelSize: 11
+                anchors.topMargin: 10
+                spacing: 10
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: item.transferState === 1 ? qsTr("Done")
+                        : item.transferState === 2 ? qsTr("Failed")
+                        : item.transferState === 3 ? qsTr("Waiting for an answer")
+                        : root.humanSize(item.received) + " / " + root.humanSize(item.total)
+                          + (item.speed > 0 ? "  ·  " + root.humanSize(item.speed) + "/s" : "")
+                          + (item.eta >= 0 ? "  ·  " + root.eta(item.eta) : "")
+                    color: item.stateColor
+                    font.family: Theme.fontMono
+                    font.pixelSize: 11
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: item.transferState === 1 && item.incoming && item.detail !== ""
+                    text: qsTr("Open")
+                    color: Theme.text
+                    font.family: Theme.fontSans
+                    font.pixelSize: 12
+                    font.underline: openArea.containsMouse
+                    MouseArea {
+                        id: openArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Backend.openReceived(item.detail)
+                    }
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: item.transferState === 1 && item.incoming && item.detail !== ""
+                    text: qsTr("Show in folder")
+                    color: Theme.text
+                    font.family: Theme.fontSans
+                    font.pixelSize: 12
+                    font.underline: showArea.containsMouse
+                    MouseArea {
+                        id: showArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Backend.showReceivedInFolder(item.detail)
+                    }
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: item.active
+                    text: "✕"
+                    color: cancelArea.containsMouse ? Theme.bad : Theme.dim
+                    font.family: Theme.fontMono
+                    font.pixelSize: 13
+                    MouseArea {
+                        id: cancelArea
+                        anchors.fill: parent
+                        anchors.margins: -6
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Backend.cancelTransfer(item.transferId)
+                    }
+                }
             }
 
             // Progress track. Stays visible when finished so a completed row

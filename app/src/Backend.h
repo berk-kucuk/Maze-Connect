@@ -5,6 +5,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <QObject>
+#include <QSet>
 #include <QQmlEngine>
 #include <QVariantList>
 #include <QVariantMap>
@@ -68,6 +69,12 @@ class Backend : public QObject {
      * canStatus / canRing / canOpen (bool, what the link allows right now).
      */
     Q_PROPERTY(QVariantList phones READ phones NOTIFY phonesChanged)
+    /// Incoming offers waiting for an answer, grouped: one entry per batch
+    /// (or lone file) with its files, total size and sender.
+    /// Paired computers, with their last system reading and what they let
+    /// this one do — the dashboard's half for desktop ↔ laptop.
+    Q_PROPERTY(QVariantList computers READ computers NOTIFY computersChanged)
+    Q_PROPERTY(QVariantList pendingOffers READ pendingOffers NOTIFY pendingOffersChanged)
 
     /**
      * Lock this computer when a chosen phone leaves.
@@ -187,6 +194,8 @@ public:
     QString statusMessage() const { return m_statusMessage; }
 
     QVariantList phones() const;
+    QVariantList pendingOffers() const;
+    QVariantList computers() const;
 
     bool dashboardVisible() const { return m_dashboardVisible; }
     void setDashboardVisible(bool visible);
@@ -238,6 +247,34 @@ public slots:
     void unpair(const QString &deviceId);
 
     void sendFile(const QString &deviceId, const QString &fileUrl);
+    /// Several files and folders at once, as one batch (urls or paths).
+    void sendFiles(const QString &deviceId, const QVariantList &urls);
+    /// Answer one waiting group: a batch by its id, a lone file by its
+    /// transfer id (batchId empty).
+    void respondToOfferGroup(const QString &deviceId, const QString &batchId, int transferId,
+                             bool accept);
+    /// Accept or decline everything waiting, from every device.
+    void respondToAllOffers(bool accept);
+    void cancelTransfer(int transferId);
+    void setAutoAcceptFiles(const QString &deviceId, bool enabled);
+    bool autoAcceptFiles(const QString &deviceId) const;
+    /// Open a received file, or the folder it is in.
+    void openReceived(const QString &path);
+    void showReceivedInFolder(const QString &path);
+    void openInbox();
+
+    // ---- Another computer ----------------------------------------------
+    void refreshComputers();
+    void refreshComputer(const QString &deviceId);
+    void requestRemoteCommands(const QString &deviceId);
+    void runRemoteCommand(const QString &deviceId, const QString &commandId);
+    void watchRemoteMedia(const QString &deviceId, bool watch);
+    void remoteMediaCommand(const QString &deviceId, const QString &player,
+                            const QString &action, double value = 0);
+    void listRemoteFolder(const QString &deviceId, const QString &path);
+    void fetchRemoteFile(const QString &deviceId, const QString &path);
+    /// Put this computer's clipboard on another computer's clipboard now.
+    void pushClipboardTo(const QString &deviceId);
 
     void setCapability(const QString &deviceId, const QString &capability, bool enabled);
     void respondToFileOffer(const QString &deviceId, int transferId, bool accept);
@@ -389,6 +426,13 @@ public slots:
     void kdeConnectRing(const QString &deviceId);
     void kdeConnectSendFile(const QString &deviceId, const QString &fileUrl);
     void kdeConnectSendClipboard(const QString &deviceId);
+    void kdeConnectSendFiles(const QString &deviceId, const QVariantList &urls);
+    void kdeConnectSendText(const QString &deviceId, const QString &text);
+    /// One of KdeConnectBridge::switchablePlugins(), on or off for a device.
+    void kdeConnectSetPlugin(const QString &deviceId, const QString &plugin, bool enabled);
+    /// Offer this computer's commands (those that need no confirmation) in
+    /// the KDE Connect app's Run command list for this device.
+    void kdeConnectSetExportCommands(const QString &deviceId, bool enabled);
 
     /// KDE Connect's own window, for its plugin and per-device settings.
     void openKdeConnectSettings();
@@ -430,6 +474,12 @@ signals:
     void securityAlert(const QString &summary, const QString &detail);
     void fileOffered(const QString &deviceId, int transferId, const QString &filename,
                      qint64 sizeBytes);
+    void pendingOffersChanged();
+    void computersChanged();
+    void remoteFolderListed(const QString &deviceId, const QString &path,
+                            const QVariantList &entries, const QString &error);
+    void remoteCommandFinished(const QString &deviceId, const QString &commandId,
+                               int exitCode, const QString &output, const QString &error);
 
 private:
     void setStatus(const QString &message);
@@ -437,6 +487,13 @@ private:
 
     mazeconnect::core::DeviceManager m_manager;
     mazeconnect::core::KdeConnectBridge m_kdeConnect;
+    /// KDE Connect devices this computer's commands are offered to.
+    QStringList m_kdeCommandDevices;
+    /// Devices whose incoming folder was looked at in this run.
+    QSet<QString> m_kdeInboxChecked;
+    void syncKdeCommands(const QString &onlyDevice = QString());
+    void onKdeConnectChanged();
+    bool isKdeDevice(const QString &deviceId) const;
     /// Status line for a KDE Connect action: @p done when it was sent,
     /// otherwise the reason it was not.
     void reportKdeConnect(bool sent, const QString &done, const QString &error);
@@ -448,6 +505,20 @@ private:
     bool m_pairingActive = false;
     bool m_pairingAnswered = false;
     QString m_statusMessage;
+
+    struct ComputerState {
+        QVariantMap status;
+        QString error;
+        qint64 updatedMs = 0;
+        QVariantList commands;
+        QString commandsError;
+        QVariantMap media;
+        QStringList running;
+    };
+    QHash<QString, ComputerState> m_computerStates;
+    /// Covers from other computers' players, "device\x1fkey" -> data URL.
+    QHash<QString, QString> m_mediaArt;
+    static QVariantMap sanitizeComputerStatus(const QJsonObject &snapshot);
 
     struct PhoneState {
         QVariantMap status;

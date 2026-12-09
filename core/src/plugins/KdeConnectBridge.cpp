@@ -7,6 +7,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSettings>
 #include <QLoggingCategory>
 #include <QSaveFile>
 #include <QUrl>
@@ -28,6 +31,14 @@ constexpr QLatin1StringView kFindInterface("org.kde.kdeconnect.device.findmyphon
 constexpr QLatin1StringView kShareInterface("org.kde.kdeconnect.device.share");
 constexpr QLatin1StringView kClipboardInterface("org.kde.kdeconnect.device.clipboard");
 constexpr QLatin1StringView kPropertiesInterface("org.freedesktop.DBus.Properties");
+constexpr QLatin1StringView kConnectivityInterface(
+    "org.kde.kdeconnect.device.connectivity_report");
+constexpr QLatin1StringView kConfigInterface("org.kde.kdeconnect.config");
+constexpr QLatin1StringView kRunCommandPlugin("kdeconnect_runcommand");
+constexpr QLatin1StringView kSharePlugin("kdeconnect_share");
+constexpr QLatin1StringView kMazeKeyPrefix("maze_");
+constexpr int kMaxShareFiles = 200;
+constexpr int kMaxExportedCommands = 64;
 
 constexpr int kChangedDebounceMs = 100;
 constexpr int kRefreshDebounceMs = 250;
@@ -190,6 +201,7 @@ bool KdeConnectBridge::ensureStarted() {
         {kDeviceInterface, "pluginsChanged"},
         {kDeviceInterface, "nameChanged"},
         {kBatteryInterface, "refreshed"},
+        {kConnectivityInterface, "refreshed"},
     };
     for (const auto &s : signalsToWatch) {
         m_bus.connect(kService, QString(), s.interface, QString::fromLatin1(s.name), this,
@@ -458,6 +470,10 @@ void KdeConnectBridge::readDevice(const QString &id, quint64 generation) {
                         readPlugins(id, generation);
                     } else {
                         d.canPing = d.canRing = d.canShare = d.canClipboard = false;
+                        d.canRunCommand = false;
+                        d.loadedPlugins.clear();
+                        d.networkType.clear();
+                        d.networkStrength = -1;
                         d.battery = -1;
                         d.charging = false;
                     }
@@ -491,6 +507,22 @@ void KdeConnectBridge::readPlugins(const QString &id, quint64 generation) {
                     d.canRing = plugins.contains(QStringLiteral("kdeconnect_findmyphone"));
                     d.canShare = plugins.contains(QStringLiteral("kdeconnect_share"));
                     d.canClipboard = plugins.contains(QStringLiteral("kdeconnect_clipboard"));
+                    d.canRunCommand = plugins.contains(kRunCommandPlugin);
+                    d.loadedPlugins.clear();
+                    for (const QString &plugin : plugins) {
+                        if (d.loadedPlugins.size() >= 64) {
+                            break;
+                        }
+                        if (plugin.size() <= 64 && plugin.startsWith(QStringLiteral("kdeconnect_"))) {
+                            d.loadedPlugins.append(plugin);
+                        }
+                    }
+                    if (plugins.contains(QStringLiteral("kdeconnect_connectivity_report"))) {
+                        readConnectivity(id, generation);
+                    } else {
+                        d.networkType.clear();
+                        d.networkStrength = -1;
+                    }
                     if (plugins.contains(QStringLiteral("kdeconnect_battery"))) {
                         readBattery(id, generation);
                     } else {
@@ -528,6 +560,41 @@ void KdeConnectBridge::readBattery(const QString &id, quint64 generation) {
                     const int charge = p.value(QStringLiteral("charge")).toInt(&ok);
                     d.battery = (ok && charge >= 0 && charge <= 100) ? charge : -1;
                     d.charging = p.value(QStringLiteral("isCharging")).toBool();
+                    scheduleChanged();
+                    break;
+                }
+            });
+}
+
+void KdeConnectBridge::readConnectivity(const QString &id, quint64 generation) {
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        kService, devicePath(id) + QStringLiteral("/connectivity_report"), kPropertiesInterface,
+        QStringLiteral("GetAll"));
+    call << QString(kConnectivityInterface);
+    call.setAutoStartService(false);
+    auto *watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(call, kCallTimeoutMs), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this, id, generation](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                if (generation != m_generation) {
+                    return;
+                }
+                const QDBusPendingReply<QVariantMap> reply = *w;
+                if (reply.isError()) {
+                    return;
+                }
+                const QVariantMap p = reply.value();
+                for (KdeConnectDevice &d : m_devices) {
+                    if (d.id != id) {
+                        continue;
+                    }
+                    d.networkType =
+                        cleanName(p.value(QStringLiteral("cellularNetworkType")).toString())
+                            .left(16);
+                    bool ok = false;
+                    const int bars =
+                        p.value(QStringLiteral("cellularNetworkStrength")).toInt(&ok);
+                    d.networkStrength = (ok && bars >= 0 && bars <= 4) ? bars : -1;
                     scheduleChanged();
                     break;
                 }
@@ -699,6 +766,169 @@ bool KdeConnectBridge::unpair(const QString &deviceId, QString &error) {
         return false;
     }
     return sendCall(devicePath(deviceId), kDeviceInterface, QStringLiteral("unpair"), {}, error);
+}
+
+// ---- more of KDE Connect: several files, plugins, run-command ---------------
+
+int KdeConnectBridge::shareFiles(const QString &deviceId, const QStringList &localPaths,
+                                 QString &error) {
+    int sent = 0;
+    for (const QString &path : localPaths) {
+        if (sent >= kMaxShareFiles) {
+            break;
+        }
+        if (QFileInfo(path).isDir()) {
+            error = tr("KDE Connect sends files, not folders");
+            continue;
+        }
+        if (shareFile(deviceId, path, error)) {
+            ++sent;
+        }
+    }
+    return sent;
+}
+
+QStringList KdeConnectBridge::switchablePlugins() {
+    // What a phone's owner is likely to want to turn off or on from here.
+    // KDE Connect's own window has the rest.
+    return {
+        QStringLiteral("kdeconnect_mpriscontrol"),   // phone controls media here
+        QStringLiteral("kdeconnect_mousepad"),       // phone as mouse/keyboard
+        QStringLiteral("kdeconnect_presenter"),      // presentation remote
+        QStringLiteral("kdeconnect_lockdevice"),     // phone locks this computer
+        QStringLiteral("kdeconnect_runcommand"),     // phone runs commands
+        QStringLiteral("kdeconnect_notifications"),  // phone notifications here
+        QStringLiteral("kdeconnect_clipboard"),      // clipboard both ways
+        QStringLiteral("kdeconnect_sftp"),           // browse the phone
+        QStringLiteral("kdeconnect_systemvolume"),   // phone sets the volume
+        QStringLiteral("kdeconnect_share"),          // files both ways
+    };
+}
+
+bool KdeConnectBridge::setPluginEnabled(const QString &deviceId, const QString &plugin,
+                                        bool enabled, QString &error) {
+    const KdeConnectDevice *d = deviceById(deviceId);
+    if (!d || !d->paired) {
+        error = tr("this device is not paired in KDE Connect");
+        return false;
+    }
+    if (!switchablePlugins().contains(plugin)) {
+        error = tr("that KDE Connect plugin is not switched from here");
+        return false;
+    }
+    return sendCall(devicePath(deviceId), kDeviceInterface, QStringLiteral("setPluginEnabled"),
+                    {plugin, enabled}, error);
+}
+
+QString KdeConnectBridge::pluginConfigPath(const QString &deviceId, const QString &plugin) {
+    if (!isValidDeviceId(deviceId) || !isValidDeviceId(plugin)) {
+        return {};
+    }
+    return configHome() + QStringLiteral("/kdeconnect/") + deviceId + QLatin1Char('/') + plugin
+        + QStringLiteral("/config");
+}
+
+QString KdeConnectBridge::shellQuote(const QStringList &argv) {
+    QStringList words;
+    words.reserve(argv.size());
+    for (QString arg : argv) {
+        arg.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        words.append(QLatin1Char('\'') + arg + QLatin1Char('\''));
+    }
+    return words.join(QLatin1Char(' '));
+}
+
+QByteArray KdeConnectBridge::mergeRunCommands(const QByteArray &existing,
+                                              const QList<KdeExportedCommand> &commands) {
+    QJsonObject merged;
+    const QJsonDocument doc = QJsonDocument::fromJson(existing);
+    if (doc.isObject()) {
+        const QJsonObject theirs = doc.object();
+        for (auto it = theirs.begin(); it != theirs.end(); ++it) {
+            if (!it.key().startsWith(kMazeKeyPrefix)) {
+                merged.insert(it.key(), it.value());
+            }
+        }
+    }
+    int added = 0;
+    for (const KdeExportedCommand &command : commands) {
+        if (added >= kMaxExportedCommands) {
+            break;
+        }
+        if (command.id.isEmpty() || command.argv.isEmpty()) {
+            continue;
+        }
+        QJsonObject entry;
+        entry.insert(QStringLiteral("name"),
+                     command.label.isEmpty() ? command.id : command.label);
+        entry.insert(QStringLiteral("command"), shellQuote(command.argv));
+        merged.insert(kMazeKeyPrefix + command.id, entry);
+        ++added;
+    }
+    return QJsonDocument(merged).toJson(QJsonDocument::Compact);
+}
+
+void KdeConnectBridge::announceConfigChanged(const QString &deviceId, const QString &plugin) {
+    if (!m_available) {
+        return;
+    }
+    // What KdeConnectPluginConfig listens for, so the running daemon reads
+    // the file again — and run-command sends the phone its new list.
+    QDBusMessage signal = QDBusMessage::createSignal(
+        QStringLiteral("/kdeconnect/") + deviceId + QLatin1Char('/') + plugin, kConfigInterface,
+        QStringLiteral("configChanged"));
+    m_bus.send(signal);
+}
+
+bool KdeConnectBridge::exportCommands(const QString &deviceId,
+                                      const QList<KdeExportedCommand> &commands,
+                                      QString &error) {
+    const QString path = pluginConfigPath(deviceId, kRunCommandPlugin);
+    if (path.isEmpty()) {
+        error = tr("not a KDE Connect device id");
+        return false;
+    }
+    if (QFileInfo(path).isSymLink() || QFileInfo(QFileInfo(path).absolutePath()).isSymLink()) {
+        error = tr("KDE Connect's command file is a link; not writing through it");
+        return false;
+    }
+    if (commands.isEmpty() && !QFileInfo::exists(path)) {
+        return true; // nothing of ours to take out
+    }
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    {
+        QSettings settings(path, QSettings::IniFormat);
+        const QByteArray existing = settings.value(QStringLiteral("commands")).toByteArray();
+        settings.setValue(QStringLiteral("commands"),
+                          QString::fromUtf8(mergeRunCommands(existing, commands)));
+        settings.sync();
+        if (settings.status() != QSettings::NoError) {
+            error = tr("could not write KDE Connect's command list");
+            return false;
+        }
+    }
+    announceConfigChanged(deviceId, kRunCommandPlugin);
+    return true;
+}
+
+bool KdeConnectBridge::adoptIncomingFolder(const QString &deviceId, const QString &folder) {
+    const QString path = pluginConfigPath(deviceId, kSharePlugin);
+    if (path.isEmpty() || folder.isEmpty() || QFileInfo(path).isSymLink()) {
+        return false;
+    }
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSettings settings(path, QSettings::IniFormat);
+    if (settings.contains(QStringLiteral("incoming_path"))) {
+        return false; // the user picked one in KDE Connect; theirs stands
+    }
+    QDir().mkpath(folder);
+    settings.setValue(QStringLiteral("incoming_path"), folder);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        return false;
+    }
+    announceConfigChanged(deviceId, kSharePlugin);
+    return true;
 }
 
 } // namespace mazeconnect::core

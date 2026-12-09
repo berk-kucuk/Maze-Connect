@@ -21,6 +21,9 @@ struct PairedDevice {
     /// one grants nothing: Capability::Approval is opt-in, and switched back
     /// off whenever this changes.
     QByteArray approvalKey;
+    /// Files from this device are taken without asking. Off unless the user
+    /// switched it on for this one device; meant for one's own computers.
+    bool autoAcceptFiles = false;
 
     bool isValid() const;
     QString fingerprint() const;
@@ -75,6 +78,12 @@ public:
 
     /// Update mutable metadata (name, enabled capabilities) for an already
     /// pinned key. Never changes the pinned key itself.
+    /// Fills in what a pairing started from this side could not know yet:
+    /// a name still equal to the device id, and an empty device type. A name
+    /// set any other way is kept. Returns false only if saving failed.
+    bool fillInIdentity(const QByteArray &publicKey, const QString &deviceName,
+                        const QString &deviceType, bool *changed = nullptr);
+
     bool update(const QByteArray &publicKey,
                 const QString &deviceName,
                 Capabilities enabledCapabilities);
@@ -89,6 +98,9 @@ public:
      */
     bool setApprovalKey(const QByteArray &publicKey, const QByteArray &approvalKey,
                         bool *changed = nullptr);
+
+    /// Take files from this device without a prompt, or stop doing so.
+    bool setAutoAcceptFiles(const QByteArray &publicKey, bool enabled);
 
     bool remove(const QByteArray &publicKey);
     void clear();

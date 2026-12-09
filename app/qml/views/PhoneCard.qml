@@ -115,9 +115,11 @@ Rectangle {
         enabled: card.connected && card.phone.canFiles === true
         keys: ["text/uri-list"]
         onDropped: (event) => {
-            for (const url of event.urls) {
-                Backend.sendFile(card.phone.deviceId, url)
-            }
+            // One batch: the phone asks once for everything dropped.
+            const list = []
+            for (const url of event.urls)
+                list.push(url.toString())
+            Backend.sendFiles(card.phone.deviceId, list)
             event.acceptProposedAction()
         }
     }

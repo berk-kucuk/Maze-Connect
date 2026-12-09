@@ -111,6 +111,14 @@ void TestDeviceManager::pairingPinsOnlyAfterBothAccept() {
     // Each pinned the other's real key.
     QCOMPARE(a.manager->pairedDevices().at(0).deviceId, b.manager->deviceId());
     QCOMPARE(b.manager->pairedDevices().at(0).deviceId, a.manager->deviceId());
+
+    // And each knows who the other is — the side that dialled too, which
+    // used to store the id as the name and no type, so a paired computer
+    // showed up as an unnamed phone.
+    QCOMPARE(a.manager->pairedDevices().at(0).deviceName, QStringLiteral("bob"));
+    QCOMPARE(a.manager->pairedDevices().at(0).deviceType, QStringLiteral("desktop"));
+    QCOMPARE(b.manager->pairedDevices().at(0).deviceName, QStringLiteral("alice"));
+    QCOMPARE(b.manager->pairedDevices().at(0).deviceType, QStringLiteral("desktop"));
 }
 
 void TestDeviceManager::rejectingPairingPinsNothing() {

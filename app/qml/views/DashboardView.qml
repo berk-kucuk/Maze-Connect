@@ -6,7 +6,12 @@ import QtQuick.Window
 import MazeConnect.App
 
 /**
- * The phones linked to this computer, and what they are doing.
+ * The phones and computers linked to this one, and what they are doing.
+ *
+ * Phones show their battery, storage and network. Other computers — a
+ * desktop and a laptop paired with each other — show their system reading,
+ * their commands, their media and their shared folder, and take files and
+ * folders dropped on their card.
  *
  * This page used to draw *this* machine's CPU, memory and disk — the reading
  * of the computer the user was already sitting in front of, which every
@@ -27,6 +32,24 @@ Item {
     signal sendTextRequested(string deviceId, string name)
 
     readonly property var phones: Backend.phones
+    readonly property var computers: Backend.computers
+    readonly property int computersLinked: {
+        let n = 0
+        for (const c of computers) if (c.connected) n += 1
+        return n
+    }
+    // Phones paired through KDE Connect, while it is switched on.
+    readonly property var kdePhones: {
+        if (Backend.kdeConnect.enabled !== true)
+            return []
+        const out = []
+        for (const d of Backend.kdeConnectDevices)
+            if (d.paired === true && d.type !== "desktop" && d.type !== "laptop")
+                out.push(d)
+        return out
+    }
+    readonly property bool anyPaired: phones.length > 0 || computers.length > 0
+                                      || kdePhones.length > 0
     readonly property int linkedCount: {
         let n = 0
         for (const p of phones) if (p.connected) n += 1
@@ -47,6 +70,8 @@ Item {
         // The command count below reads the file; nothing else loads it
         // until the Commands page is opened.
         Backend.refreshCommands()
+        if (Backend.kdeConnect.enabled === true)
+            Backend.refreshKdeConnect()
     }
     Component.onDestruction: Backend.dashboardVisible = false
 
@@ -62,8 +87,14 @@ Item {
     FileDialog {
         id: fileDialog
         property string deviceId: ""
-        title: qsTr("Choose a file to send")
-        onAccepted: Backend.sendFile(deviceId, selectedFile)
+        title: qsTr("Choose files to send")
+        fileMode: FileDialog.OpenFiles
+        onAccepted: {
+            const list = []
+            for (const u of selectedFiles)
+                list.push(u.toString())
+            Backend.sendFiles(deviceId, list)
+        }
     }
 
     // ---- No phone paired ---------------------------------------------------
@@ -71,7 +102,7 @@ Item {
         anchors.centerIn: parent
         width: Math.min(440, parent.width - 40)
         spacing: 14
-        visible: root.phones.length === 0
+        visible: !root.anyPaired
 
         Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -93,7 +124,7 @@ Item {
 
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: qsTr("No phone paired yet")
+            text: qsTr("Nothing paired yet")
             color: Theme.text
             font.family: Theme.fontSans
             font.pixelSize: 19
@@ -103,7 +134,7 @@ Item {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
-            text: qsTr("Pair your phone to see its battery, storage and network here, ring it when it is lost, send files and links both ways, and lock this computer when the phone leaves.")
+            text: qsTr("Pair your phone to see its battery, storage and network here, ring it when it is lost, and lock this computer when it leaves. Pair another computer — a laptop with your desktop — to see its system, run its commands, browse its shared folder and send files and whole folders both ways.")
             color: Theme.dim
             font.family: Theme.fontSans
             font.pixelSize: 13
@@ -112,7 +143,7 @@ Item {
 
         MazeButton {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: qsTr("Pair a phone")
+            text: qsTr("Pair a device")
             primary: true
             onClicked: root.openDevices()
         }
@@ -121,7 +152,7 @@ Item {
     // ---- The phones --------------------------------------------------------
     Flickable {
         anchors.fill: parent
-        visible: root.phones.length > 0
+        visible: root.anyPaired
         clip: true
         contentHeight: content.height
         boundsBehavior: Flickable.StopAtBounds
@@ -134,6 +165,7 @@ Item {
             Item {
                 width: parent.width
                 height: refreshButton.height
+                visible: root.phones.length > 0
 
                 SectionLabel {
                     anchors.left: parent.left
@@ -172,6 +204,80 @@ Item {
                 }
             }
 
+            // ---- Phones through KDE Connect ------------------------------------
+            Item {
+                width: parent.width
+                height: kdeRefresh.height
+                visible: root.kdePhones.length > 0
+
+                SectionLabel {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Through KDE Connect")
+                }
+
+                MazeButton {
+                    id: kdeRefresh
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Refresh")
+                    onClicked: Backend.refreshKdeConnect()
+                }
+            }
+
+            Repeater {
+                model: root.kdePhones
+
+                KdePhoneCard {
+                    required property var modelData
+                    width: content.width
+                    height: implicitHeight
+                    phone: modelData
+                    onSendTextRequested: (deviceId, name) => root.sendTextRequested(deviceId, name)
+                    onSendFileRequested: (deviceId) => {
+                        fileDialog.deviceId = deviceId
+                        fileDialog.open()
+                    }
+                }
+            }
+
+            // ---- Other computers ----------------------------------------------
+            Item {
+                width: parent.width
+                height: computersRefresh.height
+                visible: root.computers.length > 0
+
+                SectionLabel {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.computers.length === 1
+                          ? (root.computersLinked === 1 ? qsTr("Your other computer · linked")
+                                                        : qsTr("Your other computer · not reachable"))
+                          : qsTr("%1 of %2 computers linked").arg(root.computersLinked)
+                                                               .arg(root.computers.length)
+                }
+
+                MazeButton {
+                    id: computersRefresh
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Refresh")
+                    enabled: root.computersLinked > 0
+                    onClicked: Backend.refreshComputers()
+                }
+            }
+
+            Repeater {
+                model: root.computers
+
+                ComputerCard {
+                    required property var modelData
+                    width: content.width
+                    computer: modelData
+                    now: root.now
+                }
+            }
+
             // ---- At a glance -------------------------------------------------
             SectionLabel {
                 topPadding: 6
@@ -183,7 +289,7 @@ Item {
                 width: parent.width
                 spacing: 10
 
-                readonly property real tileWidth: (width - spacing * 3) / 4
+                readonly property real tileWidth: (width - spacing * 4) / 5
 
                 Repeater {
                     model: [
@@ -195,6 +301,10 @@ Item {
                           value: qsTr("%1 defined").arg(Backend.commands.length) },
                         { label: qsTr("Guard"),
                           value: Backend.guardAvailable ? qsTr("Available") : qsTr("Not installed") },
+                        { label: qsTr("Waiting files"),
+                          value: Backend.pendingOffers.length > 0
+                                 ? qsTr("%1 to answer").arg(Backend.pendingOffers.length)
+                                 : qsTr("None") },
                         { label: qsTr("Pair by address"),
                           value: Backend.listenAddress !== "" ? Backend.listenAddress : "—" }
                     ]

@@ -10,8 +10,11 @@
 #include <QLoggingCategory>
 #include <QPointer>
 #include <QProcess>
+#include <QSaveFile>
 #include <QSet>
 #include <QTimer>
+
+#include <sys/stat.h>
 
 namespace mazeconnect::core {
 namespace {
@@ -211,16 +214,31 @@ bool CommandRunner::writeCatalog(const QList<Command> &commands) {
         array.append(obj);
     }
 
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    // Written to a temporary file next to it and renamed into place: the
+    // rename replaces a link at that name rather than writing through it, and
+    // the file is owner-only before a single byte of it exists — this decides
+    // what runs as you, and nobody else may read or change it, even briefly.
+    // QSaveFile would write a link's target, so a link is refused outright.
+    if (info.isSymLink()) {
+        m_lastError = QStringLiteral("commands.json is a link; not writing through it");
+        return false;
+    }
+    // fchmod makes the temporary file owner-only before anything is written
+    // to it; setPermissions tells QSaveFile too, because newer Qt resets a
+    // new file to the umask default on commit unless it was asked through
+    // its own API — which would leave commands.json 0644.
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || ::fchmod(file.handle(), 0600) != 0
+        || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+        file.cancelWriting();
         m_lastError = QStringLiteral("commands.json could not be written");
         return false;
     }
-    file.write(QJsonDocument(array).toJson(QJsonDocument::Indented));
-    file.close();
-    // Owner-only, same as the starter file: this decides what runs as you,
-    // and a file anyone else can write is a way to run code as this user.
-    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    const QByteArray content = QJsonDocument(array).toJson(QJsonDocument::Indented);
+    if (file.write(content) != content.size() || !file.commit()) {
+        m_lastError = QStringLiteral("commands.json could not be written");
+        return false;
+    }
     return true;
 }
 

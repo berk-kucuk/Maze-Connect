@@ -22,7 +22,13 @@ inline constexpr quint32 kMaxFrame = kMaxControlFrame;
 
 // Largest accepted incoming file. A sender advertising more is refused up
 // front rather than part-way through.
-inline constexpr qint64 kMaxFileBytes = 2LL * 1024 * 1024 * 1024; // 2 GiB
+inline constexpr qint64 kMaxFileBytes = 64LL * 1024 * 1024 * 1024; // 64 GiB
+
+// Batches: files offered together and answered once.
+inline constexpr int kMaxBatchFiles = 1000;
+inline constexpr int kMaxBatchIdChars = 64;
+// Offers one device may have waiting or arriving at once.
+inline constexpr int kMaxPendingOffersPerDevice = 1000;
 
 // Discovery beacon datagrams are tiny; anything larger is not ours.
 inline constexpr int kMaxBeaconDatagram = 2048;
@@ -69,6 +75,10 @@ inline constexpr int kReplayWindowSize = 512;
 // Per-peer rate limiting on connection attempts.
 inline constexpr int kMaxConnectionsPerPeer = 4;
 inline constexpr int kPairingAttemptsPerMinute = 5;
+// Pairing rounds from all peers together. An abandoned round is invisible, so
+// without this a peer rotating keys could search for a matching code; at 20 a
+// minute, a code on screen for five minutes faces about 100 tries in 10^6.
+inline constexpr int kPairingAttemptsGlobalPerMinute = 20;
 
 // ---- approval (docs/PROTOCOL.md § approval) --------------------------------
 

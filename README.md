@@ -64,6 +64,18 @@ The Android counterpart lives at
   (optional dependency `kdeconnect`), and its devices appear under Devices
   with pairing, ping, ring, files and clipboard. Off writes per-user overrides
   so neither the session nor D-Bus activation starts it again.
+- KDE Connect phones also get a dashboard card (battery, mobile network, ring,
+  files, text, clipboard), are send targets on Transfers (files, not folders),
+  and share into the same inbox unless a folder was chosen in KDE Connect.
+  Each one has switches for media control, mouse and keyboard, presenter,
+  locking this computer, run command, notifications, clipboard, browsing the
+  phone, volume and files.
+- Commands can be offered in the KDE Connect app's Run command list, per
+  phone, off by default. Only entries that need no confirmation go there,
+  every argument is shell-quoted, and the user's own KDE commands are kept.
+  The KDE Connect app is sent the command lines and runs them on a tap.
+- Approval (unlock, sudo, polkit), Guard, killswitches, Maze AI, the phone's
+  storage reading and shared-folder previews need the Maze Connect app.
 - KDE Connect keeps its own pairing and permissions; Maze Connect's checks
   do not apply to it. Its firewall ports (1714–1764) are opened by the
   package at install, next to Maze Connect's own; the app never asks

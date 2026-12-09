@@ -3,13 +3,17 @@
 #include <QDBusConnection>
 #include <QElapsedTimer>
 #include <QJsonObject>
+#include <QHash>
 #include <QMap>
+#include <QSet>
+#include <QStringList>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 
 class QDBusMessage;
 class QProcess;
+class QNetworkAccessManager;
 
 namespace mazeconnect::core {
 
@@ -62,6 +66,12 @@ public:
     static constexpr int kMaxTextChars = 256;
     static constexpr int kMaxIdChars = 64;
     static constexpr int kCallTimeoutMs = 1500;
+    /// Cover art: the longest edge sent, the most read from a file or the
+    /// network, and how many covers are kept.
+    static constexpr int kArtEdge = 320;
+    static constexpr qint64 kMaxArtSourceBytes = 16 * 1024 * 1024;
+    static constexpr int kMaxCachedArt = 8;
+    static constexpr int kMaxArtUrlChars = 4096;
 
     /// The session bus, connected on first use.
     explicit MediaBridge(QObject *parent = nullptr);
@@ -110,6 +120,10 @@ public:
     /// Control characters removed, bounded to kMaxTextChars.
     static QString cleanText(const QString &text);
 
+    /// Decode an image and re-encode it as a small JPEG (longest edge
+    /// kArtEdge). Empty when it is not an image this decodes.
+    static QByteArray artToJpeg(const QByteArray &source);
+
     /// Parse `wpctl get-volume` output: "Volume: 0.45 [MUTED]".
     static bool parseWpctlVolume(const QByteArray &output, int &percent, bool &muted);
 
@@ -135,6 +149,7 @@ private:
         QString artist;
         QString album;
         QString trackId;
+        QString artUrl; ///< mpris:artUrl, as the player gave it
         qint64 lengthUs = 0;
         qint64 positionUs = 0;
         double volume = -1.0; ///< -1: the player does not expose one
@@ -158,6 +173,9 @@ private:
     void callPlayer(const Player &player, const QString &method,
                     const QList<QVariant> &arguments = {});
     void scheduleChanged();
+    /// Fetch and shrink a cover once; changed() follows when it is ready.
+    void loadArt(const QString &url);
+    void storeArt(const QString &url, const QByteArray &jpeg);
     Player *playerById(const QString &id);
     QString busNameForOwner(const QString &owner) const;
 
@@ -168,6 +186,13 @@ private:
     QString m_unavailableReason;
 
     QMap<QString, Player> m_players; ///< by bus name
+
+    /// artUrl -> small JPEG ("" when it could not be read, so it is not
+    /// tried again and again), oldest first for eviction.
+    QHash<QString, QByteArray> m_art;
+    QStringList m_artOrder;
+    QSet<QString> m_artLoading;
+    QNetworkAccessManager *m_net = nullptr;
     qint64 m_activityCounter = 0;
 
     QString m_volumeTool;

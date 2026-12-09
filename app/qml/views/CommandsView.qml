@@ -165,6 +165,75 @@ Item {
         }
     }
 
+    // ---- KDE Connect -----------------------------------------------------
+    // Commands can also be offered in the KDE Connect app's "Run command"
+    // list, per phone. Off until switched on: that app runs an entry the
+    // moment it is tapped and is sent the command lines themselves, so only
+    // entries that need no confirmation go there.
+    readonly property var kdePhones: {
+        if (Backend.kdeConnect.enabled !== true)
+            return []
+        const out = []
+        for (const d of Backend.kdeConnectDevices)
+            if (d.paired === true)
+                out.push(d)
+        return out
+    }
+
+    Rectangle {
+        id: kdeStrip
+        anchors.top: topBar.bottom
+        anchors.topMargin: visible ? 14 : 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        visible: root.kdePhones.length > 0 && Backend.commands.length > 0
+        height: visible ? kdeColumn.height + 24 : 0
+        radius: Theme.radiusPill + 2
+        color: Theme.pill
+
+        Column {
+            id: kdeColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+
+            SectionLabel {
+                size: 9
+                text: qsTr("In the KDE Connect app")
+            }
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: qsTr("Offer these commands in the KDE Connect app's Run command list. It runs an entry as soon as it is tapped and the phone is sent the command lines, so entries that ask for confirmation stay in the Maze Connect app.")
+                color: Theme.dim
+                font.family: Theme.fontSans
+                font.pixelSize: 11
+                lineHeight: 1.35
+            }
+            Flow {
+                width: parent.width
+                spacing: 7
+
+                Repeater {
+                    model: root.kdePhones
+
+                    MazeButton {
+                        required property var modelData
+                        text: modelData.exportCommands === true
+                              ? qsTr("%1 · offered").arg(modelData.name)
+                              : qsTr("Offer to %1").arg(modelData.name)
+                        primary: modelData.exportCommands === true
+                        onClicked: Backend.kdeConnectSetExportCommands(modelData.deviceId,
+                                                                       modelData.exportCommands !== true)
+                    }
+                }
+            }
+        }
+    }
+
     // ---- Nothing defined -------------------------------------------------
     Column {
         anchors.centerIn: parent
@@ -205,7 +274,7 @@ Item {
 
     // ---- The list --------------------------------------------------------
     ListView {
-        anchors.top: topBar.bottom
+        anchors.top: kdeStrip.bottom
         anchors.topMargin: 14
         anchors.left: parent.left
         anchors.right: parent.right

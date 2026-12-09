@@ -7,7 +7,17 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusVariant>
+#include <QBuffer>
+#include <QCryptographicHash>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QUrl>
 #include <QLoggingCategory>
 #include <QProcess>
 #include <QRegularExpression>
@@ -391,6 +401,13 @@ void MediaBridge::applyPlayerProperties(Player &player, const QVariantMap &prope
     player.album = cleanText(metadata.value(QStringLiteral("xesam:album")).toString());
     player.lengthUs = std::max<qint64>(0, metadata.value(QStringLiteral("mpris:length")).toLongLong());
     player.trackId = objectPathOf(metadata.value(QStringLiteral("mpris:trackid")));
+    // The cover, when the player names one. Read here once per address and
+    // kept small; the phone gets the picture, never the address.
+    const QString artUrl = metadata.value(QStringLiteral("mpris:artUrl")).toString();
+    player.artUrl = artUrl.size() <= kMaxArtUrlChars ? artUrl : QString();
+    if (!player.artUrl.isEmpty()) {
+        loadArt(player.artUrl);
+    }
 
     if (player.status != oldStatus || player.title != oldTitle) {
         player.lastActivity = ++m_activityCounter;
@@ -645,6 +662,110 @@ bool MediaBridge::command(const QString &playerId, MediaAction action, qint64 va
     return false;
 }
 
+// ---- cover art ----------------------------------------------------------
+
+QByteArray MediaBridge::artToJpeg(const QByteArray &source) {
+    if (source.isEmpty() || source.size() > kMaxArtSourceBytes) {
+        return {};
+    }
+    QBuffer buffer;
+    buffer.setData(source);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    reader.setAutoTransform(true);
+    // A cover is a few megapixels at most; a "cover" that claims more is not
+    // decoded at all.
+    const QSize full = reader.size();
+    if (!full.isValid() || static_cast<qint64>(full.width()) * full.height() > 40'000'000) {
+        return {};
+    }
+    const QSize scaled = full.scaled(kArtEdge, kArtEdge, Qt::KeepAspectRatio);
+    if (full.width() > kArtEdge || full.height() > kArtEdge) {
+        reader.setScaledSize(scaled);
+    }
+    QImage image = reader.read();
+    if (image.isNull()) {
+        return {};
+    }
+    if (image.width() > kArtEdge || image.height() > kArtEdge) {
+        image = image.scaled(kArtEdge, kArtEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    QByteArray jpeg;
+    QBuffer out(&jpeg);
+    out.open(QIODevice::WriteOnly);
+    if (!image.convertToFormat(QImage::Format_RGB888).save(&out, "JPEG", 82)) {
+        return {};
+    }
+    return jpeg;
+}
+
+void MediaBridge::storeArt(const QString &url, const QByteArray &jpeg) {
+    m_artLoading.remove(url);
+    if (!m_art.contains(url)) {
+        m_artOrder.append(url);
+    }
+    m_art.insert(url, jpeg);
+    while (m_artOrder.size() > kMaxCachedArt) {
+        m_art.remove(m_artOrder.takeFirst());
+    }
+    scheduleChanged();
+}
+
+void MediaBridge::loadArt(const QString &url) {
+    if (m_art.contains(url) || m_artLoading.contains(url)) {
+        return;
+    }
+    const QUrl parsed(url);
+    if (parsed.isLocalFile()) {
+        // Players put covers in their cache or next to the music. Only a
+        // plain file that decodes as an image is ever sent — anything else
+        // the address points at stays where it is.
+        const QFileInfo info(parsed.toLocalFile());
+        QByteArray jpeg;
+        if (info.isFile() && info.size() <= kMaxArtSourceBytes) {
+            QFile file(info.filePath());
+            if (file.open(QIODevice::ReadOnly)) {
+                jpeg = artToJpeg(file.read(kMaxArtSourceBytes));
+            }
+        }
+        // Not kept when it failed: a player may name the file a moment
+        // before it has finished writing it, and the next change retries.
+        if (!jpeg.isEmpty()) {
+            storeArt(url, jpeg);
+        }
+        return;
+    }
+    if (parsed.scheme() != QLatin1StringView("https") && parsed.scheme() != QLatin1StringView("http")) {
+        storeArt(url, QByteArray());
+        return;
+    }
+    // Streaming services give a web address for the cover — the same one
+    // the desktop's own media widget would load.
+    if (!m_net) {
+        m_net = new QNetworkAccessManager(this);
+    }
+    m_artLoading.insert(url);
+    QNetworkRequest request(parsed);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setMaximumRedirectsAllowed(3);
+    request.setTransferTimeout(10000);
+    QNetworkReply *reply = m_net->get(request);
+    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 received, qint64 total) {
+        if (received > kMaxArtSourceBytes || total > kMaxArtSourceBytes) {
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, url]() {
+        reply->deleteLater();
+        QByteArray jpeg;
+        if (reply->error() == QNetworkReply::NoError) {
+            jpeg = artToJpeg(reply->read(kMaxArtSourceBytes + 1));
+        }
+        storeArt(url, jpeg);
+    });
+}
+
 // ---- output ---------------------------------------------------------------
 
 void MediaBridge::scheduleChanged() {
@@ -693,6 +814,16 @@ QJsonObject MediaBridge::snapshot() const {
         if (p->volume >= 0) {
             entry.insert(QLatin1StringView("volume"),
                          static_cast<int>(std::lround(p->volume * 100.0)));
+        }
+        // The cover as a small JPEG, with a key naming it. The key lets the
+        // sender skip the picture for a device that already has it.
+        const QByteArray art = m_art.value(p->artUrl);
+        if (!art.isEmpty()) {
+            entry.insert(QLatin1StringView("artKey"),
+                         QString::fromLatin1(QCryptographicHash::hash(art, QCryptographicHash::Sha256)
+                                                 .toHex()
+                                                 .left(16)));
+            entry.insert(QLatin1StringView("artwork"), QString::fromLatin1(art.toBase64()));
         }
         players.append(entry);
     }

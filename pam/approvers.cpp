@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -171,18 +172,48 @@ QString targetUser(const QString &named) {
 
 /**
  * The user's devices.json, read **as that user**: root reading a file in
- * someone's home directory would follow whatever link they left there.
+ * someone's home directory would follow whatever link they left there. "As
+ * that user" includes the groups — the effective uid and gid alone would keep
+ * root's supplementary groups, and with them files the user cannot read.
+ * Only a regular file is read, and opening never blocks, so a FIFO left at
+ * that path cannot hang this command.
  */
 QByteArray readAsUser(const struct passwd &pw, const QString &path) {
-    if (::setegid(pw.pw_gid) != 0 || ::seteuid(pw.pw_uid) != 0) {
+    const int savedCount = ::getgroups(0, nullptr);
+    std::vector<gid_t> saved(static_cast<size_t>(savedCount > 0 ? savedCount : 0));
+    if (savedCount < 0 || ::getgroups(savedCount, saved.data()) != savedCount) {
+        die(QStringLiteral("cannot read this process's groups"));
+    }
+    int count = 64;
+    std::vector<gid_t> groups(static_cast<size_t>(count));
+    if (::getgrouplist(pw.pw_name, pw.pw_gid, groups.data(), &count) < 0) {
+        groups.resize(static_cast<size_t>(count));
+        if (::getgrouplist(pw.pw_name, pw.pw_gid, groups.data(), &count) < 0) {
+            die(QStringLiteral("cannot look up the groups of %1")
+                    .arg(QString::fromLocal8Bit(pw.pw_name)));
+        }
+    }
+    groups.resize(static_cast<size_t>(count));
+    if (::setgroups(groups.size(), groups.data()) != 0 || ::setegid(pw.pw_gid) != 0
+        || ::seteuid(pw.pw_uid) != 0) {
         die(QStringLiteral("cannot drop privileges to read %1").arg(path));
     }
     QByteArray data;
-    QFile file(path);
-    if (file.open(QIODevice::ReadOnly) && file.size() <= 4 * 1024 * 1024) {
-        data = file.readAll();
+    const int fd = ::open(QFile::encodeName(path).constData(),
+                          O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    struct stat st {};
+    if (fd >= 0 && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+        && st.st_size <= 4 * 1024 * 1024) {
+        QFile file;
+        if (file.open(fd, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) {
+            data = file.readAll();
+        }
     }
-    if (::seteuid(0) != 0 || ::setegid(0) != 0) {
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    if (::seteuid(0) != 0 || ::setegid(0) != 0
+        || ::setgroups(saved.size(), saved.data()) != 0) {
         die(QStringLiteral("cannot restore privileges"));
     }
     return data;

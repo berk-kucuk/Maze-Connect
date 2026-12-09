@@ -48,9 +48,31 @@ struct PendingPairing {
 /// An offer of an incoming file, awaiting the user's decision.
 struct PendingFileOffer {
     QString deviceId;
+    /// This computer's own id for the transfer — unique across every device,
+    /// and the one signals and the UI use.
     quint32 transferId = 0;
+    /// The sender's id, used only on its own link.
+    quint32 wireId = 0;
     QString filename;
     qint64 sizeBytes = 0;
+    /// Files offered together share a batch; empty for a lone file.
+    QString batchId;
+    /// What the batch's first offer announced: how many files, how many
+    /// bytes in all. A batch the user accepted takes later files only
+    /// within these.
+    int batchCount = 1;
+    qint64 batchBytes = 0;
+    /// Folder below the inbox ('/'-separated, validated), or empty.
+    QString relativeDir;
+    bool accepted = false;
+};
+
+/// What an outgoing offer says beyond name and size: its batch and folder.
+struct FileOfferExtras {
+    QString batchId;
+    int batchCount = 1;
+    qint64 batchBytes = 0;
+    QString relativeDir;
 };
 
 /**
@@ -186,6 +208,13 @@ public:
     bool sendFile(const QString &deviceId, const QString &localPath);
 
     /**
+     * Offer several files, and folders with everything in them, as one
+     * batch: the other side is asked once. Returns how many files were
+     * offered (0 when nothing could be).
+     */
+    int sendFiles(const QString &deviceId, const QStringList &localPaths);
+
+    /**
      * Ask a paired device for a dashboard snapshot.
      *
      * Only a report from a device we actually asked is accepted, so an
@@ -195,6 +224,20 @@ public:
 
     /// Accept or refuse an offered incoming file.
     void respondToFileOffer(const QString &deviceId, quint32 transferId, bool accept);
+
+    /// Accept or refuse every waiting offer of one batch at once; an
+    /// accepted batch also takes the rest of its files as they arrive.
+    void respondToFileBatch(const QString &deviceId, const QString &batchId, bool accept);
+
+    /// Offers still waiting for an answer, oldest first.
+    QList<PendingFileOffer> pendingFileOffers() const;
+
+    /// Stop an outgoing or incoming transfer.
+    void cancelTransfer(quint32 transferId);
+
+    /// Files from @p deviceId are taken without asking.
+    bool setAutoAcceptFiles(const QString &deviceId, bool enabled);
+    bool autoAcceptFiles(const QString &deviceId) const;
 
     /// Enable/disable a capability for one paired device.
     bool setCapabilityEnabled(const QString &deviceId, Capability capability, bool enabled);
@@ -235,8 +278,32 @@ public:
     /// Whether a connected device may use @p capability right now.
     bool allows(const QString &deviceId, Capability capability) const;
 
+    /// Whether a connected, trusted peer offers @p capability — what this
+    /// computer may ask *of it*. The peer's own user decides whether it
+    /// answers; asking needs nothing switched on here.
+    bool peerOffers(const QString &deviceId, Capability capability) const;
+    /// "desktop", "phone", … as the paired record says; empty if unknown.
+    QString deviceTypeOf(const QString &deviceId) const;
+
+    // ---- Using another computer -----------------------------------------
+    // The same requests a phone makes, sent to a paired computer. Every
+    // answer is taken only when it answers something asked here.
+
+    bool requestRemoteCommands(const QString &deviceId);
+    /// Returns the request id, 0 when it could not be asked.
+    quint32 runRemoteCommand(const QString &deviceId, const QString &commandId);
+    bool requestRemoteMedia(const QString &deviceId, bool subscribe);
+    bool sendRemoteMediaCommand(const QString &deviceId, const QString &player,
+                                const QString &action, qint64 value = 0);
+    quint32 listRemoteFolder(const QString &deviceId, const QString &path);
+    /// Ask for one file of the peer's shared folder; it arrives as a normal
+    /// transfer that is taken without a prompt, since it was asked for here.
+    quint32 fetchRemoteFile(const QString &deviceId, const QString &path);
+
     /// Send this computer's clipboard to every linked device that syncs.
     int sendClipboard(const QString &text);
+    /// The same, to one device only — "send my clipboard" on its card.
+    bool sendClipboardTo(const QString &deviceId, const QString &text);
 
     /// The one folder phones may browse. Shared with the UI.
     const SharedFolder &sharedFolder() const { return m_shared; }
@@ -304,6 +371,14 @@ signals:
     void pairingFailed(const QString &deviceId, const QString &reason);
 
     void fileOffered(const mazeconnect::core::PendingFileOffer &offer);
+    /// The set of offers waiting for an answer changed.
+    void pendingFileOffersChanged();
+    /// An incoming transfer started without a prompt (auto-accept, or a
+    /// batch the user already accepted).
+    void fileAutoAccepted(const mazeconnect::core::PendingFileOffer &offer);
+    /// An outgoing transfer was offered; @p total is its size.
+    void fileOfferSent(const QString &deviceId, quint32 transferId, const QString &filename,
+                       qint64 total);
     void fileProgress(const QString &deviceId, quint32 transferId, qint64 received, qint64 total);
     /// Bytes of an outgoing file handed to the socket so far.
     void fileSendProgress(const QString &deviceId, quint32 transferId, qint64 sent, qint64 total);
@@ -319,6 +394,16 @@ signals:
      */
     void statusReportReceived(const QString &deviceId, const QJsonObject &snapshot,
                               const QString &error);
+
+    void remoteCommandsReceived(const QString &deviceId, const QVariantList &commands,
+                                const QString &error);
+    void remoteCommandFinished(const QString &deviceId, quint32 requestId,
+                               const QString &commandId, int exitCode, const QString &output,
+                               const QString &error);
+    void remoteMediaReceived(const QString &deviceId, const QVariantMap &media);
+    void remoteFolderListed(const QString &deviceId, const QString &path,
+                            const QVariantList &entries, const QString &error);
+    void remoteFetchFailed(const QString &deviceId, const QString &path, const QString &error);
 
     /**
      * A paired device changed a killswitch.
@@ -546,6 +631,9 @@ private:
     /// Devices that want every change pushed, until they say otherwise or
     /// their link drops.
     QSet<QString> m_mediaSubscribers;
+    /// Cover keys each device has been sent, so a picture travels once.
+    QHash<QString, QSet<QString>> m_mediaArtSent;
+    QJsonObject mediaForDevice(const QString &deviceId, const QJsonObject &media);
     /// Hash of the last state pushed to each subscriber, so an unchanged
     /// state is not sent again.
     QHash<QString, QByteArray> m_lastMediaSent;
@@ -587,8 +675,10 @@ private:
 
     /// Queue a file offer; @p beforeOffer runs with the id before the offer
     /// is sent. 0 when refused.
+    using OfferExtras = FileOfferExtras;
     quint32 offerFile(const QString &deviceId, const QString &localPath,
-                      const std::function<void(quint32)> &beforeOffer = {});
+                      const std::function<void(quint32)> &beforeOffer = {},
+                      const OfferExtras &extras = OfferExtras());
     void wireRemoteInput();
     bool allowShareText(const QString &deviceId);
 
@@ -656,12 +746,49 @@ private:
     /// to put content in front of the user.
     QSet<QString> m_statusAwaiting;
 
+    // Requests this computer made of other computers, so their answers are
+    // taken only as answers.
+    QSet<QString> m_remoteCommandsAwaiting;
+    QHash<quint32, QString> m_remoteRuns;           ///< request id → device
+    QSet<QString> m_remoteMediaAwaiting;
+    QSet<QString> m_remoteMediaSubscribed;
+    QHash<quint32, QString> m_remoteListings;       ///< request id → device
+    QHash<quint32, std::pair<QString, QString>> m_remoteFetches; ///< id → device, path
+    /// incomingKey(device, wireId) → expiry: offers we asked for, taken
+    /// without a prompt.
+    QHash<QString, qint64> m_expectedFetches;
+    quint32 m_nextRemoteRequestId = 1;
+    quint32 nextRemoteRequestId();
+
     QList<std::shared_ptr<Link>> m_links;
     QHash<QString, PendingPairing> m_pendingPairings;
     QHash<quint32, PendingFileOffer> m_pendingOffers;
+    /// "deviceId\x1fwireId" → our transfer id, for every incoming transfer
+    /// that is waiting or running. The sender's ids are only unique on its
+    /// own link; two devices both sending their transfer 1 must not meet.
+    QHash<QString, quint32> m_incomingIds;
+    /// Batches the user accepted: later files of the batch are taken within
+    /// what its first offer announced, for a while.
+    struct AcceptedBatch {
+        int count = 0;
+        qint64 bytes = 0;
+        int seenCount = 0;
+        qint64 seenBytes = 0;
+        qint64 expiresMs = 0;
+    };
+    QHash<QString, AcceptedBatch> m_acceptedBatches;
+    static QString incomingKey(const QString &deviceId, quint32 wireId);
+    quint32 localIncomingId(const QString &deviceId, quint32 wireId) const;
+    void forgetIncoming(quint32 transferId);
+    bool acceptOffer(quint32 transferId, QString &reason);
+    /// Start streaming the next accepted outgoing file for @p deviceId,
+    /// unless one is already streaming: one at a time per device keeps the
+    /// receiver's open files bounded and the order the user chose.
+    void startNextOutgoing(const QString &deviceId);
 
     /// Timestamps of recent pairing attempts per peer key, for rate limiting.
     QHash<QString, QQueue<QDateTime>> m_pairingAttempts;
+    QQueue<QDateTime> m_pairingAttemptsGlobal;
 
     /// Devices we are currently dialing, so a burst of beacons cannot open
     /// several sockets to the same peer.
@@ -677,9 +804,11 @@ private:
     struct OutgoingTransfer {
         QString deviceId;
         QString path;
-        std::shared_ptr<QFile> file; ///< open once accepted
+        std::shared_ptr<QFile> file; ///< open once streaming
+        std::shared_ptr<QCryptographicHash> hash;
         qint64 sent = 0;
         qint64 size = 0;
+        bool accepted = false;
     };
     QHash<quint32, OutgoingTransfer> m_outgoingTransfers;
     quint32 m_nextTransferId = 1;

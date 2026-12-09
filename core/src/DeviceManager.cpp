@@ -8,6 +8,7 @@
 #include "mazeconnect/core/Version.h"
 
 #include <QCryptographicHash>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QNetworkInterface>
 #include <QDir>
@@ -22,6 +23,8 @@
 #include <QThreadPool>
 #include <QUuid>
 
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 #include <pwd.h>
@@ -707,6 +710,7 @@ void DeviceManager::forgetPendingWork(const QString &deviceId) {
     m_mediaWaiting.remove(deviceId);
     m_mediaSubscribers.remove(deviceId);
     m_lastMediaSent.remove(deviceId);
+    m_mediaArtSent.remove(deviceId);
     m_mediaCommandRate.remove(deviceId);
     m_media.setWatching(!m_mediaSubscribers.isEmpty());
 
@@ -781,24 +785,51 @@ void DeviceManager::abandonTransfers(const QString &deviceId, const QString &rea
             ++it;
             continue;
         }
-        if (it->file) {
-            failedIds.append(it.key());
-        }
+        // Offered and not yet answered counts too: its row would otherwise
+        // say "waiting" for a device that is gone.
+        failedIds.append(it.key());
         it = m_outgoingTransfers.erase(it);
     }
-    for (auto it = m_pendingOffers.begin(); it != m_pendingOffers.end();) {
-        if (it->deviceId != deviceId) {
-            ++it;
-            continue;
+    bool hadWaiting = false;
+    QList<quint32> incoming;
+    for (auto it = m_pendingOffers.cbegin(); it != m_pendingOffers.cend(); ++it) {
+        if (it->deviceId == deviceId) {
+            incoming.append(it.key());
+            hadWaiting = hadWaiting || !it->accepted;
         }
+    }
+    for (const quint32 id : incoming) {
         if (m_receiver) {
-            m_receiver->cancel(it.key());
+            m_receiver->cancel(id);
         }
-        failedIds.append(it.key());
-        it = m_pendingOffers.erase(it);
+        forgetIncoming(id);
+        failedIds.append(id);
+    }
+    const QString batchPrefix = incomingKey(deviceId, 0);
+    const QString devicePrefix = deviceId + QChar(0x1F);
+    for (auto it = m_expectedFetches.begin(); it != m_expectedFetches.end();) {
+        it = it.key().startsWith(devicePrefix) ? m_expectedFetches.erase(it) : std::next(it);
+    }
+    m_remoteCommandsAwaiting.remove(deviceId);
+    m_remoteMediaAwaiting.remove(deviceId);
+    m_remoteMediaSubscribed.remove(deviceId);
+    for (auto it = m_remoteRuns.begin(); it != m_remoteRuns.end();) {
+        it = it.value() == deviceId ? m_remoteRuns.erase(it) : std::next(it);
+    }
+    for (auto it = m_remoteListings.begin(); it != m_remoteListings.end();) {
+        it = it.value() == deviceId ? m_remoteListings.erase(it) : std::next(it);
+    }
+    for (auto it = m_remoteFetches.begin(); it != m_remoteFetches.end();) {
+        it = it->first == deviceId ? m_remoteFetches.erase(it) : std::next(it);
+    }
+    for (auto it = m_acceptedBatches.begin(); it != m_acceptedBatches.end();) {
+        it = it.key().startsWith(batchPrefix) ? m_acceptedBatches.erase(it) : std::next(it);
     }
     for (const quint32 id : failedIds) {
         emit fileFailed(deviceId, id, reason);
+    }
+    if (hadWaiting) {
+        emit pendingFileOffersChanged();
     }
 }
 
@@ -826,14 +857,32 @@ bool DeviceManager::capabilityAllowed(const Link &link, Capability capability) c
 
 bool DeviceManager::allowPairingAttempt(const QString &peerKeyHex) {
     const QDateTime now = QDateTime::currentDateTimeUtc();
-    QQueue<QDateTime> &attempts = m_pairingAttempts[peerKeyHex];
-    while (!attempts.isEmpty() && attempts.head().secsTo(now) > 60) {
-        attempts.dequeue();
+    const auto expired = [&now](QQueue<QDateTime> &queue) {
+        while (!queue.isEmpty() && queue.head().secsTo(now) > 60) {
+            queue.dequeue();
+        }
+    };
+    // Global first. A pairing round that is never revealed shows nothing to
+    // anyone, so a man-in-the-middle can open one, read our nonce, see that
+    // the code would not match the other screen, and walk away — then try
+    // again with a fresh key, which a per-key limit never sees. Bounding the
+    // rounds from everyone together is what keeps that search at a handful
+    // of tries out of 10^6 for as long as a code can be on screen.
+    expired(m_pairingAttemptsGlobal);
+    if (m_pairingAttemptsGlobal.size() >= limits::kPairingAttemptsGlobalPerMinute) {
+        return false;
     }
+    // Spent entries go, so keys that come and go cannot grow this map.
+    for (auto it = m_pairingAttempts.begin(); it != m_pairingAttempts.end();) {
+        expired(it.value());
+        it = it.value().isEmpty() ? m_pairingAttempts.erase(it) : std::next(it);
+    }
+    QQueue<QDateTime> &attempts = m_pairingAttempts[peerKeyHex];
     if (attempts.size() >= limits::kPairingAttemptsPerMinute) {
         return false;
     }
     attempts.enqueue(now);
+    m_pairingAttemptsGlobal.enqueue(now);
     return true;
 }
 
@@ -946,6 +995,14 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         }
         link->deviceName = deviceName;
         link->deviceType = message.string(QLatin1StringView("deviceType"), 16);
+        if (link->trusted) {
+            // Pairings started from this computer used to be stored before
+            // the peer's hello, with its id as the name and no type — so a
+            // paired computer showed up as an unnamed phone. Mend that here.
+            // deviceListChanged below tells the views.
+            m_store.fillInIdentity(connection->peerPublicKey(), link->deviceName,
+                                   link->deviceType);
+        }
         link->peerCapabilities = capabilitiesFromNames(
             message.stringList(QLatin1StringView("capabilities"), 32, 32));
         emit deviceListChanged();
@@ -959,6 +1016,13 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         qCInfo(lcLink) << "pair request from" << link->deviceId;
         if (link->trusted) {
             dropConnection(connection, QStringLiteral("pair request on an already-paired link"));
+            return;
+        }
+        // One round per link: a second PairRequest would hand the peer a
+        // fresh nonce of ours to test its committed one against, without the
+        // cost of a new connection.
+        if (!link->theirCommitment.isEmpty()) {
+            dropConnection(connection, QStringLiteral("pair request repeated"));
             return;
         }
         if (!allowPairingAttempt(hexKey(connection->peerPublicKey()))) {
@@ -1123,24 +1187,99 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         if (rawId < 0 || size < 0 || filename.isEmpty()) {
             break;
         }
-        const auto transferId = static_cast<quint32>(rawId);
+        const auto wireId = static_cast<quint32>(rawId);
+        auto reject = [&](const QString &reason) {
+            connection->send(Message::fileReject(connection->nextCounter(), wireId, reason));
+        };
 
-        QString reason;
-        if (!m_receiver->validateOffer(transferId, filename, size, reason)) {
-            Message reject = Message::fileReject(connection->nextCounter(), transferId, reason);
-            connection->send(reject);
-            emit fileFailed(link->deviceId, transferId, reason);
+        // An id already waiting or running from this device is not taken
+        // over: that would swap the name and size under a prompt already on
+        // screen. Other devices' ids are their own (m_incomingIds is keyed by
+        // device), so two phones both sending their transfer 1 never meet.
+        if (m_incomingIds.contains(incomingKey(link->deviceId, wireId))) {
+            reject(QStringLiteral("transfer id already in use"));
+            break;
+        }
+        int fromThisDevice = 0;
+        for (const PendingFileOffer &o : std::as_const(m_pendingOffers)) {
+            fromThisDevice += o.deviceId == link->deviceId ? 1 : 0;
+        }
+        if (fromThisDevice >= limits::kMaxPendingOffersPerDevice) {
+            reject(QStringLiteral("too many files waiting from this device"));
             break;
         }
 
+        // Optional fields: older senders offer one file at a time and send
+        // none of them.
         PendingFileOffer offer;
         offer.deviceId = link->deviceId;
-        offer.transferId = transferId;
+        offer.wireId = wireId;
         offer.filename = filename;
         offer.sizeBytes = size;
-        m_pendingOffers.insert(transferId, offer);
-        // Never auto-accept: an incoming file always waits for the user.
+        offer.batchId = message.string(QLatin1StringView("batch"), limits::kMaxBatchIdChars);
+        offer.batchCount = static_cast<int>(
+            message.integer(QLatin1StringView("batchCount"), limits::kMaxBatchFiles, 1));
+        offer.batchBytes = message.integer(QLatin1StringView("batchSize"),
+                                           limits::kMaxFileBytes * limits::kMaxBatchFiles, size);
+        if (offer.batchId.isEmpty() || offer.batchCount < 1) {
+            offer.batchId.clear();
+            offer.batchCount = 1;
+            offer.batchBytes = size;
+        }
+        bool dirOk = false;
+        offer.relativeDir = FileTransferReceiver::sanitizeRelativeDir(
+            message.string(QLatin1StringView("path"), FileTransferReceiver::kMaxFolderPathChars),
+            &dirOk);
+
+        offer.transferId = m_nextTransferId++;
+        if (m_nextTransferId == 0) {
+            m_nextTransferId = 1;
+        }
+        QString reason;
+        if (!dirOk) {
+            reason = QStringLiteral("unsafe folder");
+        }
+        if (!reason.isEmpty()
+            || !m_receiver->validateOffer(offer.transferId, filename, size, reason,
+                                          offer.relativeDir)) {
+            reject(reason);
+            emit fileFailed(link->deviceId, offer.transferId, reason);
+            break;
+        }
+
+        m_pendingOffers.insert(offer.transferId, offer);
+        m_incomingIds.insert(incomingKey(link->deviceId, wireId), offer.transferId);
+
+        // Taken without a prompt only when the user said so: for this
+        // device always, or for this batch, within what it announced.
+        bool autoAccept = m_store.deviceForId(link->deviceId).autoAcceptFiles;
+        const qint64 fetchExpiry = m_expectedFetches.take(incomingKey(link->deviceId, wireId));
+        if (fetchExpiry > QDateTime::currentMSecsSinceEpoch()) {
+            autoAccept = true; // a file this computer asked for from the shared folder
+        }
+        if (!autoAccept && !offer.batchId.isEmpty()) {
+            const QString batchKey = incomingKey(link->deviceId, 0) + offer.batchId;
+            auto batch = m_acceptedBatches.find(batchKey);
+            if (batch != m_acceptedBatches.end()
+                && QDateTime::currentMSecsSinceEpoch() < batch->expiresMs
+                && batch->seenCount + 1 <= batch->count
+                && batch->seenBytes + size <= batch->bytes) {
+                batch->seenCount += 1;
+                batch->seenBytes += size;
+                autoAccept = true;
+            }
+        }
+        if (autoAccept) {
+            const PendingFileOffer started = offer;
+            if (acceptOffer(offer.transferId, reason)) {
+                emit fileAutoAccepted(started);
+            }
+            break;
+        }
+        // Otherwise it waits for the user, with every other offer that is
+        // waiting — a second file no longer hides the first.
         emit fileOffered(offer);
+        emit pendingFileOffersChanged();
         break;
     }
 
@@ -1155,23 +1294,11 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         const auto transferId = static_cast<quint32>(rawId);
         auto it = m_outgoingTransfers.find(transferId);
         // Only a file we offered to *this* device, and only once.
-        if (it == m_outgoingTransfers.end() || it->deviceId != link->deviceId || it->file) {
+        if (it == m_outgoingTransfers.end() || it->deviceId != link->deviceId || it->accepted) {
             break;
         }
-
-        auto file = std::make_shared<QFile>(it->path);
-        if (!file->open(QIODevice::ReadOnly)) {
-            Message cancel = Message::fileCancel(connection->nextCounter(), transferId,
-                                                 QStringLiteral("cannot read source file"));
-            connection->send(cancel);
-            m_outgoingTransfers.erase(it);
-            emit fileFailed(link->deviceId, transferId, tr("cannot read the file"));
-            break;
-        }
-        it->file = file;
-        it->size = file->size();
-        it->sent = 0;
-        pumpOutgoing(transferId);
+        it->accepted = true;
+        startNextOutgoing(link->deviceId);
         break;
     }
 
@@ -1181,24 +1308,30 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         if (rawId < 0) {
             break;
         }
-        const auto transferId = static_cast<quint32>(rawId);
+        const auto wireId = static_cast<quint32>(rawId);
+        const QString reason = message.string(QLatin1StringView("reason"), 256);
         // Either direction, but only this device's own transfer: ids are
         // small numbers, and one device must not be able to cancel another's.
-        bool matched = false;
-        const auto out = m_outgoingTransfers.find(transferId);
+        // Ours go by our id; theirs by the id on their link.
+        const auto out = m_outgoingTransfers.find(wireId);
         if (out != m_outgoingTransfers.end() && out->deviceId == link->deviceId) {
             m_outgoingTransfers.erase(out);
-            matched = true;
+            emit fileFailed(link->deviceId, wireId, reason);
+            startNextOutgoing(link->deviceId);
         }
-        const auto in = m_pendingOffers.find(transferId);
-        if (in != m_pendingOffers.end() && in->deviceId == link->deviceId) {
-            m_receiver->cancel(transferId);
-            m_pendingOffers.erase(in);
-            matched = true;
-        }
-        if (matched) {
-            emit fileFailed(link->deviceId, transferId,
-                            message.string(QLatin1StringView("reason"), 256));
+        // Only a cancel names an incoming transfer; a reject is the answer
+        // to an offer of ours.
+        if (message.type() == MessageType::FileCancel) {
+            const quint32 local = localIncomingId(link->deviceId, wireId);
+            if (local != 0) {
+                const bool waiting = !m_pendingOffers.value(local).accepted;
+                m_receiver->cancel(local);
+                forgetIncoming(local);
+                emit fileFailed(link->deviceId, local, reason);
+                if (waiting) {
+                    emit pendingFileOffersChanged();
+                }
+            }
         }
         break;
     }
@@ -1211,19 +1344,21 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         if (rawId < 0) {
             break;
         }
-        const auto transferId = static_cast<quint32>(rawId);
-        if (m_pendingOffers.value(transferId).deviceId != link->deviceId) {
+        const quint32 local = localIncomingId(link->deviceId, static_cast<quint32>(rawId));
+        if (local == 0 || !m_receiver->hasTransfer(local)) {
             break; // not a transfer this device is sending us
         }
+        // Optional: a sender that hashed what it sent. Present means checked.
+        const QByteArray sha = message.binary(QLatin1StringView("sha256"), 32);
 
         QString finalPath;
         QString reason;
-        if (m_receiver->finish(transferId, finalPath, reason)) {
-            emit fileReceived(link->deviceId, transferId, finalPath);
+        if (m_receiver->finish(local, finalPath, reason, sha)) {
+            emit fileReceived(link->deviceId, local, finalPath);
         } else {
-            emit fileFailed(link->deviceId, transferId, reason);
+            emit fileFailed(link->deviceId, local, reason);
         }
-        m_pendingOffers.remove(transferId);
+        forgetIncoming(local);
         break;
     }
 
@@ -1326,13 +1461,54 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
         break;
     }
 
-    case MessageType::CommandCatalog:
-    case MessageType::CommandResult:
-        // The desktop answers these; it never asks. A phone has no command
-        // list for us to run.
-        qCInfo(lcLink) << "ignoring unsolicited" << Message::typeName(message.type())
-                       << "from" << link->deviceId;
+    case MessageType::CommandCatalog: {
+        // Only as the answer to a list this computer asked another for.
+        if (!m_remoteCommandsAwaiting.remove(link->deviceId)) {
+            qCInfo(lcLink) << "ignoring unsolicited command catalog from" << link->deviceId;
+            break;
+        }
+        QVariantList commands;
+        const QJsonArray entries = message.body().value(QLatin1StringView("commands")).toArray();
+        for (const QJsonValue &value : entries) {
+            if (commands.size() >= 200) {
+                break;
+            }
+            const QJsonObject entry = value.toObject();
+            const QString id = entry.value(QLatin1StringView("id")).toString().left(64);
+            const QString label = entry.value(QLatin1StringView("label")).toString().left(120);
+            if (id.isEmpty() || label.isEmpty()) {
+                continue;
+            }
+            QVariantMap item;
+            item.insert(QStringLiteral("id"), id);
+            item.insert(QStringLiteral("label"), label);
+            item.insert(QStringLiteral("confirm"),
+                        entry.value(QLatin1StringView("confirm")).toBool(true));
+            item.insert(QStringLiteral("pinned"),
+                        entry.value(QLatin1StringView("pinned")).toBool(false));
+            commands.append(item);
+        }
+        emit remoteCommandsReceived(link->deviceId, commands,
+                                    message.string(QLatin1StringView("error"), 200));
         break;
+    }
+
+    case MessageType::CommandResult: {
+        const qint64 rawId = message.integer(QLatin1StringView("requestId"), 0xFFFFFFFFLL);
+        const auto requestId = static_cast<quint32>(qMax<qint64>(rawId, 0));
+        const auto run = m_remoteRuns.find(requestId);
+        if (rawId <= 0 || run == m_remoteRuns.end() || run.value() != link->deviceId) {
+            qCInfo(lcLink) << "ignoring unsolicited command result from" << link->deviceId;
+            break;
+        }
+        m_remoteRuns.erase(run);
+        emit remoteCommandFinished(
+            link->deviceId, requestId, message.string(QLatin1StringView("id"), 64),
+            static_cast<int>(message.integer(QLatin1StringView("exitCode"), 255, -1)),
+            message.text(QLatin1StringView("output"), 64 * 1024),
+            message.string(QLatin1StringView("error"), 200));
+        break;
+    }
 
     case MessageType::AiModels: {
         if (!capabilityAllowed(*link, Capability::Ai)) {
@@ -1447,6 +1623,9 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
             m_mediaSubscribers.remove(link->deviceId);
         }
         m_lastMediaSent.remove(link->deviceId);
+        // A new request may come from an app that has just started and kept
+        // no pictures: send the covers again.
+        m_mediaArtSent.remove(link->deviceId);
         if (!m_media.ensureStarted()) {
             sendMediaState(connection, QString());
             break;
@@ -1796,16 +1975,88 @@ void DeviceManager::handleMessage(Connection *connection, const Message &message
     case MessageType::ApprovalCancel:
     case MessageType::LockPhone:
         // Computer -> phone only.
+    case MessageType::FolderListing: {
+        const qint64 rawId = message.integer(QLatin1StringView("requestId"), 0xFFFFFFFFLL);
+        const auto requestId = static_cast<quint32>(qMax<qint64>(rawId, 0));
+        const auto listing = m_remoteListings.find(requestId);
+        if (rawId <= 0 || listing == m_remoteListings.end() || listing.value() != link->deviceId) {
+            qCInfo(lcLink) << "ignoring unsolicited folder listing from" << link->deviceId;
+            break;
+        }
+        m_remoteListings.erase(listing);
+        QVariantList entries;
+        for (const QJsonValue &value : message.body().value(QLatin1StringView("entries")).toArray()) {
+            if (entries.size() >= 2000) {
+                break;
+            }
+            const QJsonObject entry = value.toObject();
+            const QString name = PathSanitizer::sanitizeFilename(
+                entry.value(QLatin1StringView("name")).toString().left(limits::kMaxFilenameChars));
+            if (name.isEmpty()) {
+                continue;
+            }
+            QVariantMap item;
+            item.insert(QStringLiteral("name"), name);
+            item.insert(QStringLiteral("dir"), entry.value(QLatin1StringView("dir")).toBool());
+            item.insert(QStringLiteral("size"),
+                        qMax(0.0, entry.value(QLatin1StringView("size")).toDouble()));
+            item.insert(QStringLiteral("modified"),
+                        entry.value(QLatin1StringView("mtime")).toDouble());
+            entries.append(item);
+        }
+        emit remoteFolderListed(link->deviceId,
+                                message.string(QLatin1StringView("path"), SharedFolder::kMaxPathChars),
+                                entries, message.string(QLatin1StringView("error"), 200));
+        break;
+    }
+
+    case MessageType::FolderFetchResult: {
+        const qint64 rawId = message.integer(QLatin1StringView("requestId"), 0xFFFFFFFFLL);
+        const auto requestId = static_cast<quint32>(qMax<qint64>(rawId, 0));
+        const auto fetch = m_remoteFetches.find(requestId);
+        if (rawId <= 0 || fetch == m_remoteFetches.end() || fetch->first != link->deviceId) {
+            qCInfo(lcLink) << "ignoring unsolicited fetch result from" << link->deviceId;
+            break;
+        }
+        const QString path = fetch->second;
+        m_remoteFetches.erase(fetch);
+        const QString error = message.string(QLatin1StringView("error"), 200);
+        const qint64 wire = message.integer(QLatin1StringView("transferId"), 0xFFFFFFFFLL);
+        if (!error.isEmpty() || wire <= 0) {
+            emit remoteFetchFailed(link->deviceId, path,
+                                   error.isEmpty() ? tr("the file could not be sent") : error);
+            break;
+        }
+        // The offer follows on the same ordered link; it is taken without a
+        // prompt because it was asked for here — but only that one id, and
+        // only for a minute.
+        m_expectedFetches.insert(incomingKey(link->deviceId, static_cast<quint32>(wire)),
+                                 QDateTime::currentMSecsSinceEpoch() + 60 * 1000);
+        break;
+    }
+
     case MessageType::InputState:
-    case MessageType::FolderListing:
-    case MessageType::FolderFetchResult:
     case MessageType::FolderPreviewResult:
         // Computer -> phone only.
     case MessageType::PhoneStatusRequest:
     case MessageType::FindPhone:
         // Phone-side messages: a computer has no battery reading to give and
         // no ringer to sound. A peer sending one has the direction wrong.
-    case MessageType::MediaState:
+    case MessageType::MediaState: {
+        // Asked for, or subscribed to, from here — otherwise it is noise.
+        if (!m_remoteMediaAwaiting.remove(link->deviceId)
+            && !m_remoteMediaSubscribed.contains(link->deviceId)) {
+            qCInfo(lcLink) << "ignoring unsolicited media state from" << link->deviceId;
+            break;
+        }
+        const QJsonObject media = message.unvalidatedObject(QLatin1StringView("media"));
+        if (QJsonDocument(media).toJson(QJsonDocument::Compact).size() > 64 * 1024) {
+            break;
+        }
+        emit remoteMediaReceived(link->deviceId, media.toVariantMap());
+        break;
+    }
+
     case MessageType::GuardReport:
     case MessageType::GuardResult:
     case MessageType::OpenOnPhone:
@@ -1933,8 +2184,9 @@ void DeviceManager::handleData(Connection *connection, quint32 transferId,
         dropConnection(connection, QStringLiteral("data frame without file-transfer capability"));
         return;
     }
-    if (!m_receiver->hasTransfer(transferId)
-        || m_pendingOffers.value(transferId).deviceId != link->deviceId) {
+    // The frame carries the sender's id; ours is looked up on its link.
+    const quint32 local = localIncomingId(link->deviceId, transferId);
+    if (local == 0 || !m_receiver->hasTransfer(local)) {
         // Data for a transfer the user never accepted: refuse rather than
         // start writing on the strength of the data frame alone.
         dropConnection(connection, QStringLiteral("data for an unaccepted transfer"));
@@ -1942,10 +2194,11 @@ void DeviceManager::handleData(Connection *connection, quint32 transferId,
     }
 
     QString reason;
-    if (!m_receiver->appendChunk(transferId, chunk, reason)) {
+    if (!m_receiver->appendChunk(local, chunk, reason)) {
         Message cancel = Message::fileCancel(connection->nextCounter(), transferId, reason);
         connection->send(cancel);
-        emit fileFailed(link->deviceId, transferId, reason);
+        forgetIncoming(local);
+        emit fileFailed(link->deviceId, local, reason);
     }
 }
 
@@ -1963,6 +2216,16 @@ void DeviceManager::finalizePairing(const std::shared_ptr<Link> &link) {
     device.deviceId = it->deviceId;
     device.deviceName = it->deviceName;
     device.deviceType = it->deviceType;
+    // A pairing this computer started was recorded before the peer said
+    // who it is; its hello has the real name and type.
+    if (link->helloReceived) {
+        if (!link->deviceName.isEmpty()) {
+            device.deviceName = link->deviceName;
+        }
+        if (!link->deviceType.isEmpty()) {
+            device.deviceType = link->deviceType;
+        }
+    }
     device.publicKey = it->peerPublicKey;
     device.pairedAt = QDateTime::currentDateTimeUtc();
     device.enabledCapabilities = defaultEnabledCapabilities();
@@ -2146,11 +2409,101 @@ bool DeviceManager::setCapabilityEnabled(const QString &deviceId, Capability cap
 }
 
 bool DeviceManager::sendFile(const QString &deviceId, const QString &localPath) {
-    return offerFile(deviceId, localPath) != 0;
+    return sendFiles(deviceId, {localPath}) > 0;
+}
+
+int DeviceManager::sendFiles(const QString &deviceId, const QStringList &localPaths) {
+    const auto link = linkForDevice(deviceId);
+    if (!link || !capabilityAllowed(*link, Capability::FileTransfer)) {
+        return 0;
+    }
+    // Everything to send, with the folder each file goes into on the far
+    // side. A folder keeps its own name and its layout; links are not
+    // followed out of it, and hidden files are left behind.
+    struct Item {
+        QString path;
+        QString dir;
+        qint64 size = 0;
+    };
+    QList<Item> items;
+    qint64 total = 0;
+    bool tooMany = false;
+    for (const QString &path : localPaths) {
+        const QFileInfo info(path);
+        if (info.isSymLink()) {
+            continue;
+        }
+        if (info.isFile()) {
+            if (info.size() <= limits::kMaxFileBytes) {
+                items.append({info.absoluteFilePath(), QString(), info.size()});
+                total += info.size();
+            }
+        } else if (info.isDir()) {
+            const QString base = info.fileName();
+            const QDir root(info.absoluteFilePath());
+            QDirIterator walk(root.absolutePath(),
+                              QDir::Files | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+                              QDirIterator::Subdirectories);
+            while (walk.hasNext()) {
+                const QFileInfo file(walk.next());
+                if (file.isSymLink() || !file.isFile() || file.size() > limits::kMaxFileBytes) {
+                    continue;
+                }
+                const QString rel = root.relativeFilePath(file.absolutePath());
+                if (rel.split(u'/').contains(QStringLiteral(".."))
+                    || rel.split(u'/').size() >= FileTransferReceiver::kMaxFolderDepth) {
+                    continue;
+                }
+                bool hidden = file.fileName().startsWith(u'.');
+                for (const QString &part : rel.split(u'/')) {
+                    hidden = hidden || part.startsWith(u'.');
+                }
+                if (hidden) {
+                    continue;
+                }
+                items.append({file.absoluteFilePath(),
+                              rel == QLatin1StringView(".") ? base : base + u'/' + rel,
+                              file.size()});
+                total += file.size();
+                if (items.size() >= limits::kMaxBatchFiles) {
+                    tooMany = true;
+                    break;
+                }
+            }
+        }
+        if (items.size() >= limits::kMaxBatchFiles) {
+            tooMany = true;
+            break;
+        }
+    }
+    if (tooMany) {
+        qCWarning(lcLink) << "sending only the first" << limits::kMaxBatchFiles << "files";
+    }
+    if (items.isEmpty()) {
+        return 0;
+    }
+
+    OfferExtras extras;
+    if (items.size() > 1 || !items.first().dir.isEmpty()) {
+        QByteArray raw(12, Qt::Uninitialized);
+        QRandomGenerator::system()->generate(raw.begin(), raw.end());
+        extras.batchId = QString::fromLatin1(raw.toHex());
+        extras.batchCount = static_cast<int>(items.size());
+        extras.batchBytes = total;
+    }
+    int offered = 0;
+    for (const Item &item : std::as_const(items)) {
+        extras.relativeDir = item.dir;
+        if (offerFile(deviceId, item.path, {}, extras) != 0) {
+            ++offered;
+        }
+    }
+    return offered;
 }
 
 quint32 DeviceManager::offerFile(const QString &deviceId, const QString &localPath,
-                                 const std::function<void(quint32)> &beforeOffer) {
+                                 const std::function<void(quint32)> &beforeOffer,
+                                 const OfferExtras &extras) {
     const auto link = linkForDevice(deviceId);
     if (!link || !capabilityAllowed(*link, Capability::FileTransfer)) {
         return 0;
@@ -2161,6 +2514,9 @@ quint32 DeviceManager::offerFile(const QString &deviceId, const QString &localPa
     }
 
     const quint32 transferId = m_nextTransferId++;
+    if (m_nextTransferId == 0) {
+        m_nextTransferId = 1;
+    }
     OutgoingTransfer transfer;
     transfer.deviceId = deviceId;
     transfer.path = localPath;
@@ -2172,27 +2528,74 @@ quint32 DeviceManager::offerFile(const QString &deviceId, const QString &localPa
     }
     Message offer = Message::fileOffer(link->connection->nextCounter(), transferId,
                                        info.fileName(), info.size());
+    QJsonObject body = offer.body();
+    body.remove(QLatin1StringView("v"));
+    body.remove(QLatin1StringView("t"));
+    body.remove(QLatin1StringView("c"));
+    // Optional fields an older receiver ignores: the batch it belongs to,
+    // and the folder it goes into.
+    if (!extras.batchId.isEmpty()) {
+        body.insert(QLatin1StringView("batch"), extras.batchId);
+        body.insert(QLatin1StringView("batchCount"), extras.batchCount);
+        body.insert(QLatin1StringView("batchSize"), static_cast<double>(extras.batchBytes));
+    }
+    if (!extras.relativeDir.isEmpty()) {
+        body.insert(QLatin1StringView("path"), extras.relativeDir);
+    }
     // A picture travels with a small preview, so the phone can see what it
-    // is being asked to accept. Optional: an older phone ignores the field.
-    if (thumbnailer::looksLikeImage(info.fileName())) {
+    // is being asked to accept. Skipped inside a big batch: decoding a few
+    // hundred photos here would stall everything else.
+    if (thumbnailer::looksLikeImage(info.fileName()) && extras.batchCount <= 20) {
         QSize size;
         QString error;
         const QByteArray jpeg =
             thumbnailer::jpegPreview(localPath, thumbnailer::kOfferEdge, size, error);
         if (!jpeg.isEmpty()) {
-            QJsonObject body = offer.body();
-            body.remove(QLatin1StringView("v"));
-            body.remove(QLatin1StringView("t"));
-            body.remove(QLatin1StringView("c"));
             body.insert(QLatin1StringView("thumbnail"), QString::fromLatin1(jpeg.toBase64()));
-            offer = Message(MessageType::FileOffer, offer.counter(), body);
         }
     }
+    offer = Message(MessageType::FileOffer, offer.counter(), body);
     if (!link->connection->send(offer)) {
         m_outgoingTransfers.remove(transferId);
         return 0;
     }
+    emit fileOfferSent(deviceId, transferId, info.fileName(), info.size());
     return transferId;
+}
+
+void DeviceManager::startNextOutgoing(const QString &deviceId) {
+    quint32 next = 0;
+    for (auto it = m_outgoingTransfers.cbegin(); it != m_outgoingTransfers.cend(); ++it) {
+        if (it->deviceId != deviceId) {
+            continue;
+        }
+        if (it->file) {
+            return; // one is streaming already
+        }
+        if (it->accepted && (next == 0 || it.key() < next)) {
+            next = it.key();
+        }
+    }
+    if (next == 0) {
+        return;
+    }
+    auto it = m_outgoingTransfers.find(next);
+    auto file = std::make_shared<QFile>(it->path);
+    if (!file->open(QIODevice::ReadOnly)) {
+        if (Connection *connection = connectionForDevice(deviceId)) {
+            connection->send(Message::fileCancel(connection->nextCounter(), next,
+                                                 QStringLiteral("cannot read source file")));
+        }
+        m_outgoingTransfers.erase(it);
+        emit fileFailed(deviceId, next, tr("cannot read the file"));
+        startNextOutgoing(deviceId);
+        return;
+    }
+    it->file = file;
+    it->hash = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
+    it->size = file->size();
+    it->sent = 0;
+    pumpOutgoing(next);
 }
 
 void DeviceManager::pumpOutgoing(quint32 transferId) {
@@ -2218,9 +2621,17 @@ void DeviceManager::pumpOutgoing(quint32 transferId) {
         if (chunk.isEmpty()) {
             const bool complete = it->file->atEnd() && it->sent == it->size;
             const qint64 size = it->size;
+            const QByteArray digest = it->hash->result();
             m_outgoingTransfers.erase(it);
             if (complete) {
-                connection->send(Message::fileComplete(connection->nextCounter(), transferId));
+                Message done = Message::fileComplete(connection->nextCounter(), transferId);
+                QJsonObject body = done.body();
+                body.remove(QLatin1StringView("v"));
+                body.remove(QLatin1StringView("t"));
+                body.remove(QLatin1StringView("c"));
+                // Lets the far side check what arrived; an older one ignores it.
+                body.insert(QLatin1StringView("sha256"), QString::fromLatin1(digest.toBase64()));
+                connection->send(Message(MessageType::FileComplete, done.counter(), body));
                 emit fileSendProgress(deviceId, transferId, size, size);
                 emit fileSent(deviceId, transferId);
             } else {
@@ -2230,6 +2641,10 @@ void DeviceManager::pumpOutgoing(quint32 transferId) {
                                                      QStringLiteral("the file changed while sending")));
                 emit fileFailed(deviceId, transferId, tr("the file changed while it was being sent"));
             }
+            // Queued, not called: a batch of small files would otherwise
+            // finish one inside the other, as deep as the batch is long.
+            QMetaObject::invokeMethod(this, [this, deviceId]() { startNextOutgoing(deviceId); },
+                                      Qt::QueuedConnection);
             return;
         }
         if (it->sent + chunk.size() > it->size || !connection->sendData(transferId, chunk)) {
@@ -2237,8 +2652,13 @@ void DeviceManager::pumpOutgoing(quint32 transferId) {
             connection->send(Message::fileCancel(connection->nextCounter(), transferId,
                                                  QStringLiteral("could not send the file")));
             emit fileFailed(deviceId, transferId, tr("could not send the file"));
+            // Queued, not called: a batch of small files would otherwise
+            // finish one inside the other, as deep as the batch is long.
+            QMetaObject::invokeMethod(this, [this, deviceId]() { startNextOutgoing(deviceId); },
+                                      Qt::QueuedConnection);
             return;
         }
+        it->hash->addData(chunk);
         it->sent += chunk.size();
     }
     emit fileSendProgress(deviceId, transferId, it->sent, it->size);
@@ -2272,7 +2692,35 @@ void DeviceManager::sendMediaState(Connection *connection, const QString &notice
     if (!notice.isEmpty()) {
         media.insert(QLatin1StringView("notice"), notice.left(200));
     }
-    connection->send(Message::mediaState(connection->nextCounter(), media));
+    const auto link = linkFor(connection);
+    connection->send(Message::mediaState(connection->nextCounter(),
+                                         link ? mediaForDevice(link->deviceId, media) : media));
+}
+
+QJsonObject DeviceManager::mediaForDevice(const QString &deviceId, const QJsonObject &media) {
+    // A cover goes to each device once; afterwards only its key, which the
+    // device matches against the picture it kept.
+    QSet<QString> &sent = m_mediaArtSent[deviceId];
+    QJsonArray players = media.value(QLatin1StringView("players")).toArray();
+    for (qsizetype i = 0; i < players.size(); ++i) {
+        QJsonObject entry = players.at(i).toObject();
+        const QString key = entry.value(QLatin1StringView("artKey")).toString();
+        if (key.isEmpty()) {
+            continue;
+        }
+        if (sent.contains(key)) {
+            entry.remove(QLatin1StringView("artwork"));
+            players[i] = entry;
+        } else {
+            if (sent.size() >= 64) {
+                sent.clear();
+            }
+            sent.insert(key);
+        }
+    }
+    QJsonObject out = media;
+    out.insert(QLatin1StringView("players"), players);
+    return out;
 }
 
 void DeviceManager::deliverMediaState() {
@@ -2304,7 +2752,8 @@ void DeviceManager::deliverMediaState() {
             continue;
         }
         m_lastMediaSent.insert(deviceId, digest);
-        connection->send(Message::mediaState(connection->nextCounter(), media));
+        connection->send(Message::mediaState(connection->nextCounter(),
+                                             mediaForDevice(deviceId, media)));
     }
     m_media.setWatching(!m_mediaSubscribers.isEmpty());
 }
@@ -2419,6 +2868,17 @@ int DeviceManager::sendClipboard(const QString &text) {
     return sent;
 }
 
+bool DeviceManager::sendClipboardTo(const QString &deviceId, const QString &text) {
+    if (text.isEmpty() || text.size() > limits::kMaxShareTextChars) {
+        return false;
+    }
+    const auto link = linkForDevice(deviceId);
+    if (!link || !capabilityAllowed(*link, Capability::ClipboardSync)) {
+        return false;
+    }
+    return link->connection->send(Message::clipboardSync(link->connection->nextCounter(), text));
+}
+
 bool DeviceManager::screenLocked() {
     static QElapsedTimer clock;
     if (!clock.isValid()) {
@@ -2517,10 +2977,9 @@ void DeviceManager::wireRemoteInput() {
 
 bool DeviceManager::requestStatus(const QString &deviceId) {
     const auto link = linkForDevice(deviceId);
-    // The peer must offer systemStatus and the local user must have enabled
-    // it for this device — the same two conditions as any other capability.
-    // Asking is harmless, but a request we know will be refused is noise.
-    if (!link || !capabilityAllowed(*link, Capability::SystemStatus)) {
+    // Asking needs only that the peer offers it: whether it answers is its
+    // user's switch, not ours. The answer is taken only because we asked.
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::SystemStatus)) {
         return false;
     }
     Message request = Message::statusRequest(link->connection->nextCounter());
@@ -2531,35 +2990,282 @@ bool DeviceManager::requestStatus(const QString &deviceId) {
     return true;
 }
 
-void DeviceManager::respondToFileOffer(const QString &deviceId, quint32 transferId, bool accept) {
+bool DeviceManager::peerOffers(const QString &deviceId, Capability capability) const {
+    for (const auto &link : m_links) {
+        if (link->deviceId == deviceId && link->trusted) {
+            return link->peerCapabilities.testFlag(capability);
+        }
+    }
+    return false;
+}
+
+QString DeviceManager::deviceTypeOf(const QString &deviceId) const {
+    return m_store.deviceForId(deviceId).deviceType;
+}
+
+quint32 DeviceManager::nextRemoteRequestId() {
+    const quint32 id = m_nextRemoteRequestId++;
+    if (m_nextRemoteRequestId == 0 || m_nextRemoteRequestId > 0x7FFFFFFF) {
+        m_nextRemoteRequestId = 1;
+    }
+    return id;
+}
+
+bool DeviceManager::requestRemoteCommands(const QString &deviceId) {
     const auto link = linkForDevice(deviceId);
-    if (!link) {
-        return;
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::Commands)) {
+        return false;
     }
+    if (!link->connection->send(Message::commandList(link->connection->nextCounter()))) {
+        return false;
+    }
+    m_remoteCommandsAwaiting.insert(deviceId);
+    return true;
+}
+
+quint32 DeviceManager::runRemoteCommand(const QString &deviceId, const QString &commandId) {
+    const auto link = linkForDevice(deviceId);
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::Commands)
+        || commandId.isEmpty() || commandId.size() > 64 || m_remoteRuns.size() >= 64) {
+        return 0;
+    }
+    const quint32 requestId = nextRemoteRequestId();
+    if (!link->connection->send(
+            Message::commandRun(link->connection->nextCounter(), requestId, commandId))) {
+        return 0;
+    }
+    m_remoteRuns.insert(requestId, deviceId);
+    recordAudit(deviceId, QStringLiteral("Ran a command on this computer's peer"), commandId);
+    return requestId;
+}
+
+bool DeviceManager::requestRemoteMedia(const QString &deviceId, bool subscribe) {
+    const auto link = linkForDevice(deviceId);
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::Media)) {
+        return false;
+    }
+    if (!link->connection->send(Message::mediaRequest(link->connection->nextCounter(), subscribe))) {
+        return false;
+    }
+    m_remoteMediaAwaiting.insert(deviceId);
+    if (subscribe) {
+        m_remoteMediaSubscribed.insert(deviceId);
+    } else {
+        m_remoteMediaSubscribed.remove(deviceId);
+    }
+    return true;
+}
+
+bool DeviceManager::sendRemoteMediaCommand(const QString &deviceId, const QString &player,
+                                           const QString &action, qint64 value) {
+    const auto link = linkForDevice(deviceId);
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::Media)) {
+        return false;
+    }
+    if (!link->connection->send(Message::mediaCommand(link->connection->nextCounter(),
+                                                      player.left(256), action.left(32), value))) {
+        return false;
+    }
+    m_remoteMediaAwaiting.insert(deviceId);
+    return true;
+}
+
+quint32 DeviceManager::listRemoteFolder(const QString &deviceId, const QString &path) {
+    const auto link = linkForDevice(deviceId);
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::SharedFolder)
+        || path.size() > SharedFolder::kMaxPathChars || m_remoteListings.size() >= 32) {
+        return 0;
+    }
+    const quint32 requestId = nextRemoteRequestId();
+    if (!link->connection->send(
+            Message::folderList(link->connection->nextCounter(), requestId, path))) {
+        return 0;
+    }
+    m_remoteListings.insert(requestId, deviceId);
+    return requestId;
+}
+
+quint32 DeviceManager::fetchRemoteFile(const QString &deviceId, const QString &path) {
+    const auto link = linkForDevice(deviceId);
+    if (!link || !link->trusted || !link->peerCapabilities.testFlag(Capability::SharedFolder)
+        || !capabilityAllowed(*link, Capability::FileTransfer) || path.isEmpty()
+        || path.size() > SharedFolder::kMaxPathChars || m_remoteFetches.size() >= 64) {
+        return 0;
+    }
+    const quint32 requestId = nextRemoteRequestId();
+    if (!link->connection->send(
+            Message::folderFetch(link->connection->nextCounter(), requestId, path))) {
+        return 0;
+    }
+    m_remoteFetches.insert(requestId, {deviceId, path});
+    return requestId;
+}
+
+QString DeviceManager::incomingKey(const QString &deviceId, quint32 wireId) {
+    return deviceId + QChar(0x1F) + QString::number(wireId);
+}
+
+quint32 DeviceManager::localIncomingId(const QString &deviceId, quint32 wireId) const {
+    return m_incomingIds.value(incomingKey(deviceId, wireId), 0);
+}
+
+void DeviceManager::forgetIncoming(quint32 transferId) {
     const auto it = m_pendingOffers.find(transferId);
-    if (it == m_pendingOffers.end() || it->deviceId != deviceId) {
+    if (it == m_pendingOffers.end()) {
         return;
     }
+    m_incomingIds.remove(incomingKey(it->deviceId, it->wireId));
+    m_pendingOffers.erase(it);
+}
 
-    if (!accept) {
-        Message reject = Message::fileReject(link->connection->nextCounter(), transferId,
-                                             QStringLiteral("declined"));
-        link->connection->send(reject);
-        m_pendingOffers.erase(it);
-        return;
+bool DeviceManager::acceptOffer(quint32 transferId, QString &reason) {
+    const auto it = m_pendingOffers.find(transferId);
+    if (it == m_pendingOffers.end() || it->accepted) {
+        reason = QStringLiteral("no such offer");
+        return false;
     }
-
-    QString reason;
-    if (!m_receiver->begin(transferId, it->filename, it->sizeBytes, reason)) {
-        Message reject = Message::fileReject(link->connection->nextCounter(), transferId, reason);
-        link->connection->send(reject);
-        m_pendingOffers.erase(it);
+    const auto link = linkForDevice(it->deviceId);
+    if (!link) {
+        reason = tr("the device is not connected");
+        forgetIncoming(transferId);
+        return false;
+    }
+    const QString deviceId = it->deviceId;
+    const quint32 wireId = it->wireId;
+    if (!m_receiver->begin(transferId, it->filename, it->sizeBytes, reason, it->relativeDir)) {
+        link->connection->send(
+            Message::fileReject(link->connection->nextCounter(), wireId, reason));
+        forgetIncoming(transferId);
         emit fileFailed(deviceId, transferId, reason);
+        return false;
+    }
+    it->accepted = true;
+    link->connection->send(Message::fileAccept(link->connection->nextCounter(), wireId));
+    return true;
+}
+
+void DeviceManager::respondToFileOffer(const QString &deviceId, quint32 transferId, bool accept) {
+    const auto it = m_pendingOffers.find(transferId);
+    if (it == m_pendingOffers.end() || it->deviceId != deviceId || it->accepted) {
         return;
     }
+    if (!accept) {
+        if (const auto link = linkForDevice(deviceId)) {
+            link->connection->send(Message::fileReject(link->connection->nextCounter(),
+                                                       it->wireId, QStringLiteral("declined")));
+        }
+        forgetIncoming(transferId);
+        emit pendingFileOffersChanged();
+        return;
+    }
+    QString reason;
+    acceptOffer(transferId, reason);
+    emit pendingFileOffersChanged();
+}
 
-    Message accepted = Message::fileAccept(link->connection->nextCounter(), transferId);
-    link->connection->send(accepted);
+void DeviceManager::respondToFileBatch(const QString &deviceId, const QString &batchId,
+                                       bool accept) {
+    if (batchId.isEmpty()) {
+        return;
+    }
+    QList<quint32> ids;
+    int announcedCount = 0;
+    qint64 announcedBytes = 0;
+    int count = 0;
+    qint64 bytes = 0;
+    for (auto it = m_pendingOffers.cbegin(); it != m_pendingOffers.cend(); ++it) {
+        if (it->deviceId == deviceId && it->batchId == batchId && !it->accepted) {
+            ids.append(it.key());
+            // The smallest announcement wins: a sender cannot raise what the
+            // user agreed to by announcing more on a later file.
+            announcedCount = announcedCount == 0 ? it->batchCount
+                                                 : qMin(announcedCount, it->batchCount);
+            announcedBytes = announcedBytes == 0 ? it->batchBytes
+                                                 : qMin(announcedBytes, it->batchBytes);
+            count += 1;
+            bytes += it->sizeBytes;
+        }
+    }
+    if (ids.isEmpty()) {
+        return;
+    }
+    std::sort(ids.begin(), ids.end());
+    if (accept) {
+        // The rest of the batch, still on its way, is taken within what was
+        // announced — for ten minutes, which a batch never needs.
+        AcceptedBatch batch;
+        batch.count = announcedCount;
+        batch.bytes = announcedBytes;
+        batch.seenCount = count;
+        batch.seenBytes = bytes;
+        batch.expiresMs = QDateTime::currentMSecsSinceEpoch() + 10 * 60 * 1000;
+        m_acceptedBatches.insert(incomingKey(deviceId, 0) + batchId, batch);
+    }
+    for (const quint32 id : std::as_const(ids)) {
+        respondToFileOffer(deviceId, id, accept);
+    }
+}
+
+QList<PendingFileOffer> DeviceManager::pendingFileOffers() const {
+    QList<PendingFileOffer> out;
+    for (const PendingFileOffer &offer : m_pendingOffers) {
+        if (!offer.accepted) {
+            out.append(offer);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const PendingFileOffer &a, const PendingFileOffer &b) {
+        return a.transferId < b.transferId;
+    });
+    return out;
+}
+
+void DeviceManager::cancelTransfer(quint32 transferId) {
+    const auto out = m_outgoingTransfers.find(transferId);
+    if (out != m_outgoingTransfers.end()) {
+        const QString deviceId = out->deviceId;
+        m_outgoingTransfers.erase(out);
+        if (Connection *connection = connectionForDevice(deviceId)) {
+            connection->send(Message::fileCancel(connection->nextCounter(), transferId,
+                                                 QStringLiteral("cancelled by the sender")));
+        }
+        emit fileFailed(deviceId, transferId, tr("cancelled"));
+        startNextOutgoing(deviceId);
+        return;
+    }
+    const auto in = m_pendingOffers.find(transferId);
+    if (in == m_pendingOffers.end()) {
+        return;
+    }
+    const QString deviceId = in->deviceId;
+    const quint32 wireId = in->wireId;
+    const bool waiting = !in->accepted;
+    if (Connection *connection = connectionForDevice(deviceId)) {
+        connection->send(waiting
+            ? Message::fileReject(connection->nextCounter(), wireId, QStringLiteral("declined"))
+            : Message::fileCancel(connection->nextCounter(), wireId,
+                                  QStringLiteral("cancelled by the receiver")));
+    }
+    m_receiver->cancel(transferId);
+    forgetIncoming(transferId);
+    emit fileFailed(deviceId, transferId, tr("cancelled"));
+    if (waiting) {
+        emit pendingFileOffersChanged();
+    }
+}
+
+bool DeviceManager::setAutoAcceptFiles(const QString &deviceId, bool enabled) {
+    const PairedDevice device = m_store.deviceForId(deviceId);
+    if (!device.isValid() || !m_store.setAutoAcceptFiles(device.publicKey, enabled)) {
+        return false;
+    }
+    recordAudit(deviceId, enabled ? QStringLiteral("Files accepted without asking")
+                                  : QStringLiteral("Files ask again"));
+    emit deviceListChanged();
+    return true;
+}
+
+bool DeviceManager::autoAcceptFiles(const QString &deviceId) const {
+    return m_store.deviceForId(deviceId).autoAcceptFiles;
 }
 
 void DeviceManager::onDeviceDiscovered(const DiscoveredDevice &device) {

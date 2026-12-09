@@ -160,6 +160,61 @@ Transfer ids are scoped to the device that offered them. A `fileAccept`,
 `fileCancel`, `fileComplete` or data frame from any other device for the
 same id is ignored (or, for a data frame, drops that link).
 
+Each side keeps its own id for an incoming transfer and maps the sender's id
+to it per link, so two devices that both send their transfer 1 at the same
+time never meet. The wire always carries the sender's id.
+
+### Batches, folders and checksums
+
+All three are optional fields; a peer that does not know them reads a plain
+offer and asks once per file, as before.
+
+```json
+{ "v": 4, "t": "fileOffer", "c": 20, "transferId": 41, "filename": "a.jpg", "size": 204800,
+  "batch": "9f2c…", "batchCount": 120, "batchSize": 734003200, "path": "Holiday/Day 1" }
+{ "v": 4, "t": "fileComplete", "c": 31, "transferId": 41, "sha256": "<base64, 32 bytes>" }
+```
+
+- **`batch`** (≤ 64 chars), **`batchCount`** (≤ 1000), **`batchSize`**: the
+  files of one send. The receiver shows the batch as one question. When the
+  user accepts it, the rest of that batch is taken without asking — only
+  within the smallest count and size any of its offers announced, and only
+  for ten minutes. A batch the user did not accept still asks.
+- **`path`**: the folder below the receiver's inbox the file goes into,
+  `/`-separated, at most 16 levels and 1024 characters. Each part goes
+  through the filename rule; empty, `.` and `..` parts, a leading `/` and
+  backslashes refuse the offer. The receiver creates the folders one by one,
+  refuses a symlink anywhere on the way, and checks the canonical result is
+  still inside the inbox.
+- **`sha256`** on `fileComplete`: the hash of the bytes sent. When present
+  the receiver compares it and discards a file that does not match.
+
+A sender streams one file at a time to each device, in the order offered;
+the rest wait accepted. A receiver registers up to 2000 accepted transfers
+but opens at most 16 files at once — a file opens with its first data. The
+largest file is 64 GiB.
+
+Each device can be set, on the receiving side only, to have its files taken
+without asking ("auto-accept"). It is off by default and set per device.
+
+### Media cover art
+
+A player entry in `mediaState` may carry `artKey` (hex, names the picture)
+and `artwork` (base64 JPEG, at most 320 px on its longest edge), read from the
+player's `mpris:artUrl` — a local file or an http(s) address, at most 16 MB
+read and only if it decodes as an image. The computer sends `artwork` once
+per key per device; later states carry only `artKey`, and the receiver shows
+the picture it kept. A new `mediaRequest` sends the covers again. Receivers
+take the picture only as strict base64 of a JPEG no larger than 1024 px.
+
+### Computer ↔ computer
+
+A computer paired with another computer uses the same requests a phone makes
+(`statusRequest`, `commandList`/`commandRun`, `mediaRequest`/`mediaCommand`,
+`folderList`/`folderFetch`). The answers are taken only as answers to a
+request it made, from the device it asked. The asked side's own per-device
+switches decide whether it answers, exactly as for a phone.
+
 ## systemStatus
 
 `statusRequest` carries nothing but the envelope. That is the whole of the

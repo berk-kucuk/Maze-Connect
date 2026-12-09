@@ -29,6 +29,21 @@ struct KdeConnectDevice {
     bool canRing = false;
     bool canShare = false;
     bool canClipboard = false;
+    bool canRunCommand = false;
+    /// The phone's mobile network, from the connectivity report plugin:
+    /// "LTE", "5G", … and 0..4 bars; empty / -1 without a reading.
+    QString networkType;
+    int networkStrength = -1;
+    /// Plugins KDE Connect has running for this device — on here and
+    /// supported by the other side.
+    QStringList loadedPlugins;
+};
+
+/// A Maze command as it is handed to KDE Connect's run-command plugin.
+struct KdeExportedCommand {
+    QString id;
+    QString label;
+    QStringList argv;
 };
 
 /**
@@ -128,6 +143,30 @@ public:
     bool rejectPairing(const QString &deviceId, QString &error);
     bool unpair(const QString &deviceId, QString &error);
 
+    /// Several files, one share each — KDE Connect has no batches. Folders
+    /// are skipped. Returns how many were sent.
+    int shareFiles(const QString &deviceId, const QStringList &localPaths, QString &error);
+
+    /// KDE Connect plugins Maze Connect offers a switch for, by KDE's name.
+    static QStringList switchablePlugins();
+    bool setPluginEnabled(const QString &deviceId, const QString &plugin, bool enabled,
+                          QString &error);
+
+    /**
+     * Put @p commands in KDE Connect's run-command list for this device,
+     * next to whatever the user set up there themselves (theirs is kept;
+     * ours carry a "maze_" key). An empty list takes ours out again.
+     * KDE Connect runs a command through /bin/sh -c, so every argument is
+     * quoted — nothing in it is ever interpreted by the shell. The phone is
+     * sent the list, command lines included.
+     */
+    bool exportCommands(const QString &deviceId, const QList<KdeExportedCommand> &commands,
+                        QString &error);
+
+    /// Files the phone shares land in @p folder — only when the user has
+    /// not chosen a folder in KDE Connect already. True when it was set.
+    bool adoptIncomingFolder(const QString &deviceId, const QString &folder);
+
     // ---- exposed for tests ------------------------------------------------
 
     /// What KDE Connect uses as an id and as an object path element:
@@ -136,6 +175,17 @@ public:
 
     /// The marker line both overrides carry, so only our own files are removed.
     static QString overrideMarker();
+
+    /// `~/.config/kdeconnect/<device>/<plugin>/config`; empty for a bad id.
+    static QString pluginConfigPath(const QString &deviceId, const QString &plugin);
+
+    /// One shell word per argument: '…' with ' written as '\''.
+    static QString shellQuote(const QStringList &argv);
+
+    /// The run-command JSON with ours replaced by @p commands; theirs kept.
+    /// Invalid or non-object JSON counts as empty.
+    static QByteArray mergeRunCommands(const QByteArray &existing,
+                                       const QList<KdeExportedCommand> &commands);
 
 signals:
     /// Something changed: installed/enabled/running, a device.
@@ -156,6 +206,8 @@ private:
     void readDevice(const QString &id, quint64 generation);
     void readPlugins(const QString &id, quint64 generation);
     void readBattery(const QString &id, quint64 generation);
+    void readConnectivity(const QString &id, quint64 generation);
+    void announceConfigChanged(const QString &deviceId, const QString &plugin);
     void reloadBusConfig(bool startAfter);
     void quitDaemon();
     void scheduleChanged();

@@ -1,5 +1,6 @@
 #include <QtTest>
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
@@ -21,6 +22,10 @@ private slots:
     void removesPartialFileOnCancel();
     void doesNotOverwriteExistingFile();
     void refusesDuplicateTransferId();
+    void rejectsDamagedFile();
+    void savesIntoSafeFolder();
+    void receivesEmptyFile();
+    void capsOpenFilesNotAcceptedOnes();
 };
 
 void TestFileTransfer::receivesCompleteFile() {
@@ -145,6 +150,74 @@ void TestFileTransfer::refusesDuplicateTransferId() {
     QString reason;
     QVERIFY(receiver.begin(1, QStringLiteral("a.txt"), 10, reason));
     QVERIFY(!receiver.begin(1, QStringLiteral("b.txt"), 10, reason));
+}
+
+void TestFileTransfer::rejectsDamagedFile() {
+    QTemporaryDir tmp;
+    FileTransferReceiver receiver(tmp.filePath(QStringLiteral("inbox")));
+    const QByteArray body = QByteArrayLiteral("the real bytes");
+
+    QString reason;
+    QString path;
+    QVERIFY(receiver.begin(1, QStringLiteral("check.txt"), body.size(), reason));
+    QVERIFY(receiver.appendChunk(1, body, reason));
+    const QByteArray wrong = QCryptographicHash::hash("other", QCryptographicHash::Sha256);
+    QVERIFY(!receiver.finish(1, path, reason, wrong));
+    QVERIFY(!QFile::exists(QDir(receiver.inboxRoot()).filePath(QStringLiteral("check.txt"))));
+
+    QVERIFY(receiver.begin(2, QStringLiteral("check.txt"), body.size(), reason));
+    QVERIFY(receiver.appendChunk(2, body, reason));
+    const QByteArray right = QCryptographicHash::hash(body, QCryptographicHash::Sha256);
+    QVERIFY2(receiver.finish(2, path, reason, right), qPrintable(reason));
+}
+
+void TestFileTransfer::savesIntoSafeFolder() {
+    QTemporaryDir tmp;
+    FileTransferReceiver receiver(tmp.filePath(QStringLiteral("inbox")));
+
+    QString reason;
+    QString path;
+    QVERIFY(receiver.begin(1, QStringLiteral("a.txt"), 1, reason, QStringLiteral("Photos/2026")));
+    QVERIFY(receiver.appendChunk(1, QByteArrayLiteral("x"), reason));
+    QVERIFY2(receiver.finish(1, path, reason), qPrintable(reason));
+    QCOMPARE(QFileInfo(path).absolutePath(),
+             QDir(receiver.inboxRoot()).filePath(QStringLiteral("Photos/2026")));
+
+    for (const QString &bad : {QStringLiteral("../out"), QStringLiteral("a/../../out"),
+                               QStringLiteral("/etc"), QStringLiteral("a//b"),
+                               QStringLiteral("a\\b")}) {
+        bool ok = true;
+        FileTransferReceiver::sanitizeRelativeDir(bad, &ok);
+        QVERIFY2(!ok, qPrintable(bad));
+    }
+    QVERIFY(!receiver.begin(2, QStringLiteral("b.txt"), 1, reason, QStringLiteral("../escape")));
+}
+
+void TestFileTransfer::receivesEmptyFile() {
+    QTemporaryDir tmp;
+    FileTransferReceiver receiver(tmp.filePath(QStringLiteral("inbox")));
+
+    QString reason;
+    QString path;
+    QVERIFY(receiver.begin(1, QStringLiteral("empty.txt"), 0, reason));
+    QVERIFY2(receiver.finish(1, path, reason), qPrintable(reason));
+    QCOMPARE(QFileInfo(path).size(), 0);
+}
+
+void TestFileTransfer::capsOpenFilesNotAcceptedOnes() {
+    QTemporaryDir tmp;
+    FileTransferReceiver receiver(tmp.filePath(QStringLiteral("inbox")));
+
+    QString reason;
+    const int many = FileTransferReceiver::kMaxOpenFiles + 4;
+    for (int i = 1; i <= many; ++i) {
+        QVERIFY(receiver.begin(i, QStringLiteral("f%1.bin").arg(i), 10, reason));
+    }
+    for (int i = 1; i <= FileTransferReceiver::kMaxOpenFiles; ++i) {
+        QVERIFY2(receiver.appendChunk(i, QByteArray(1, 'x'), reason), qPrintable(reason));
+    }
+    QVERIFY(!receiver.appendChunk(FileTransferReceiver::kMaxOpenFiles + 1, QByteArray(1, 'x'),
+                                  reason));
 }
 
 QTEST_MAIN(TestFileTransfer)
