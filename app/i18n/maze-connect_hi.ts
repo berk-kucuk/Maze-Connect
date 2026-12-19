@@ -1578,6 +1578,10 @@ Copied to the clipboard.</source>
         <translation>भेजने के लिए फ़ोल्डर चुनें</translation>
     </message>
     <message>
+        <source>for Maze Linux</source>
+        <translation>Maze Linux के लिए</translation>
+    </message>
+    <message>
         <source>Your devices</source>
         <translation>आपके डिवाइस</translation>
     </message>
@@ -1859,6 +1863,10 @@ Copied to the clipboard.</source>
     <message>
         <source>Open</source>
         <translation>खोलें</translation>
+    </message>
+    <message>
+        <source>Maze Connect %1 · for Maze Linux</source>
+        <translation>Maze Connect %1 · Maze Linux के लिए</translation>
     </message>
     <message>
         <source>sudo and polkit (Partition Manager, Discover, run0…) can ask the phone first. The prompt shows a two-digit code; type it on the phone and touch the sensor. No phone, no answer, or an SSH session — the password is asked as before.</source>

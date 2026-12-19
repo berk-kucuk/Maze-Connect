@@ -100,6 +100,11 @@ install(FILES packaging/maze-connect.desktop
     OPTIONAL
 )
 
+# The version shown in Settings, from project() — one place to bump.
+target_compile_definitions(maze-connect PRIVATE
+    MAZECONNECT_VERSION="${PROJECT_VERSION}"
+)
+
 target_link_libraries(maze-connect
     PRIVATE
         mazeconnect-core

@@ -16,6 +16,7 @@ int main(int argc, char *argv[]) {
     // link. Nothing else here uses a widget.
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Maze Connect"));
+    QApplication::setApplicationVersion(QStringLiteral(MAZECONNECT_VERSION));
     QApplication::setOrganizationName(QStringLiteral("Maze Linux"));
     QApplication::setOrganizationDomain(QStringLiteral("mazelinux.org"));
     QApplication::setDesktopFileName(QStringLiteral("maze-connect"));

@@ -1578,6 +1578,10 @@ Naar het klembord gekopieerd.</translation>
         <translation>Kies een map om te verzenden</translation>
     </message>
     <message>
+        <source>for Maze Linux</source>
+        <translation>voor Maze Linux</translation>
+    </message>
+    <message>
         <source>Your devices</source>
         <translation>Je apparaten</translation>
     </message>
@@ -1859,6 +1863,10 @@ Naar het klembord gekopieerd.</translation>
     <message>
         <source>Open</source>
         <translation>Openen</translation>
+    </message>
+    <message>
+        <source>Maze Connect %1 · for Maze Linux</source>
+        <translation>Maze Connect %1 · voor Maze Linux</translation>
     </message>
     <message>
         <source>sudo and polkit (Partition Manager, Discover, run0…) can ask the phone first. The prompt shows a two-digit code; type it on the phone and touch the sensor. No phone, no answer, or an SSH session — the password is asked as before.</source>

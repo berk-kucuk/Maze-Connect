@@ -1578,6 +1578,10 @@ Copié dans le presse-papiers.</translation>
         <translation>Choisir un dossier à envoyer</translation>
     </message>
     <message>
+        <source>for Maze Linux</source>
+        <translation>pour Maze Linux</translation>
+    </message>
+    <message>
         <source>Your devices</source>
         <translation>Vos appareils</translation>
     </message>
@@ -1859,6 +1863,10 @@ Copié dans le presse-papiers.</translation>
     <message>
         <source>Open</source>
         <translation>Ouvrir</translation>
+    </message>
+    <message>
+        <source>Maze Connect %1 · for Maze Linux</source>
+        <translation>Maze Connect %1 · pour Maze Linux</translation>
     </message>
     <message>
         <source>sudo and polkit (Partition Manager, Discover, run0…) can ask the phone first. The prompt shows a two-digit code; type it on the phone and touch the sensor. No phone, no answer, or an SSH session — the password is asked as before.</source>

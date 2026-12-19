@@ -212,6 +212,16 @@ Item {
                 label: qsTr("Paired devices")
                 value: Backend.pairedCount
             }
+
+            Text {
+                width: parent.width
+                topPadding: 18
+                horizontalAlignment: Text.AlignHCenter
+                text: qsTr("Maze Connect %1 · for Maze Linux").arg(Qt.application.version)
+                color: Theme.faint
+                font.family: Theme.fontMono
+                font.pixelSize: 10
+            }
         }
 
         // ---- Commands ------------------------------------------------------

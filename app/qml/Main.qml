@@ -220,7 +220,7 @@ Window {
                 anchors.top: parent.top
                 anchors.margins: 16
                 anchors.topMargin: 22
-                height: 40
+                height: 50
 
                 DragHandler {
                     target: null
@@ -232,15 +232,22 @@ Window {
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
                     source: Theme.logoPath
-                    width: 34
-                    height: 34
+                    // The mark itself as tall as the three lines beside it.
+                    // It fills 644 of the image's 1024 px (172–852 across,
+                    // 190–834 down), so the image is drawn larger and the
+                    // transparent edge is taken back with the margins.
+                    readonly property real edge: height * 172 / 1024
+                    width: brandText.implicitHeight * 1024 / 644
+                    height: width
+                    anchors.leftMargin: -edge
                     fillMode: Image.PreserveAspectFit
                     visible: status === Image.Ready
                 }
 
                 Column {
+                    id: brandText
                     anchors.left: mark.visible ? mark.right : parent.left
-                    anchors.leftMargin: mark.visible ? 11 : 4
+                    anchors.leftMargin: mark.visible ? 12 - mark.edge : 4
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 2
 
@@ -250,6 +257,12 @@ Window {
                         font.family: Theme.fontSans
                         font.pixelSize: 14
                         font.weight: Font.Bold
+                    }
+                    Text {
+                        text: qsTr("for Maze Linux")
+                        color: Theme.faint
+                        font.family: Theme.fontSans
+                        font.pixelSize: 10
                     }
                     Text {
                         text: Backend.connectedCount > 0

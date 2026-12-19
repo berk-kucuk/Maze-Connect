@@ -1578,6 +1578,10 @@ Copied to the clipboard.</source>
         <translation>보낼 폴더 선택</translation>
     </message>
     <message>
+        <source>for Maze Linux</source>
+        <translation>Maze Linux용</translation>
+    </message>
+    <message>
         <source>Your devices</source>
         <translation>내 기기</translation>
     </message>
@@ -1859,6 +1863,10 @@ Copied to the clipboard.</source>
     <message>
         <source>Open</source>
         <translation>열기</translation>
+    </message>
+    <message>
+        <source>Maze Connect %1 · for Maze Linux</source>
+        <translation>Maze Connect %1 · Maze Linux용</translation>
     </message>
     <message>
         <source>sudo and polkit (Partition Manager, Discover, run0…) can ask the phone first. The prompt shows a two-digit code; type it on the phone and touch the sensor. No phone, no answer, or an SSH session — the password is asked as before.</source>
