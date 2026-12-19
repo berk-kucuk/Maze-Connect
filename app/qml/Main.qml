@@ -1,4 +1,7 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
+import QtQuick.Dialogs
 import QtQuick.Window
 import MazeConnect.App
 
@@ -7,16 +10,26 @@ import MazeConnect.App
  *
  * The window has no Plasma decoration: the rounded glass panel *is* the
  * window edge, and TitleBar supplies the drag handle and the window
- * buttons. A square decoration drawn around a rounded panel is what the
- * rest of the suite deliberately avoids.
+ * buttons.
+ *
+ * The layout is built around devices. The sidebar lists the phones and
+ * computers linked to this one; picking one opens its page, and everything
+ * this app does — files, text, ringing, locking, its media and commands, what
+ * it may do here — is on that page. What used to be pages of their own
+ * (Dashboard, Transfers, Commands, Guard) were features looking for a device
+ * to act on; Guard in particular switched *this* computer's hardware, which
+ * is maze-tools' job and has nothing to do with a linked device.
+ *
+ * Only three things are not about one device: pairing a new one, the
+ * activity log, and the app's settings. They sit below the devices.
  */
 Window {
     id: root
 
-    width: 1000
-    height: 680
-    minimumWidth: 860
-    minimumHeight: 560
+    width: 1100
+    height: 720
+    minimumWidth: 900
+    minimumHeight: 600
     // Shown from C++ once it is known whether this is a normal launch or the
     // autostart one (`--tray`). Starting visible and hiding afterwards let the
     // window flash on screen at every login, which is the thing autostart in
@@ -27,14 +40,141 @@ Window {
     flags: Qt.Window | Qt.FramelessWindowHint
     color: "transparent"
 
-    // Blur behind the panel is applied from C++ (WindowEffects), since it is
-    // a property of the window rather than of the scene.
+    // ---- Devices ----------------------------------------------------------
 
-    // The dashboard is the home page once there is a phone to show on it;
-    // before that, the page that pairs one. Decided once at start — after
-    // that the page is the user's choice.
-    property int currentView: 0
-    Component.onCompleted: currentView = Backend.pairedCount > 0 ? 0 : 1
+    /// Every paired device, in one list: Maze Connect phones, other
+    /// computers, and — while the switch is on — KDE Connect devices.
+    /// `source` says which backend acts on it; `kind` only how to draw it.
+    readonly property var devices: {
+        const out = []
+        for (const p of Backend.phones) {
+            const s = p.status || {}
+            out.push({ source: "maze", kind: "phone", deviceId: p.deviceId, name: p.name,
+                       connected: p.connected === true, ringing: p.ringing === true,
+                       battery: s.batteryLevel !== undefined ? s.batteryLevel : -1,
+                       charging: s.charging === true })
+        }
+        for (const c of Backend.computers) {
+            const s = c.status || {}
+            out.push({ source: "maze", kind: "computer", deviceId: c.deviceId, name: c.name,
+                       connected: c.connected === true, ringing: false,
+                       battery: s.batteryLevel !== undefined ? s.batteryLevel : -1,
+                       charging: s.charging === true })
+        }
+        if (Backend.kdeConnect.enabled === true) {
+            for (const k of Backend.kdeConnectDevices) {
+                if (k.paired !== true)
+                    continue
+                out.push({ source: "kde",
+                           kind: k.type === "desktop" || k.type === "laptop" ? "computer" : "phone",
+                           deviceId: k.deviceId, name: k.name,
+                           connected: k.reachable === true, ringing: false,
+                           battery: k.battery !== undefined ? k.battery : -1,
+                           charging: k.charging === true })
+            }
+        }
+        return out
+    }
+
+    /// "device", "pair", "activity" or "settings".
+    property string page: "device"
+    property string selectedId: ""
+
+    /// The selected device's entry, or null when it is gone (forgotten).
+    readonly property var selected: {
+        for (const d of devices)
+            if (d.deviceId === selectedId)
+                return d
+        return null
+    }
+
+    function openDevice(deviceId) {
+        selectedId = deviceId
+        page = "device"
+    }
+
+    function openPage(name) {
+        page = name
+        if (name === "activity")
+            Backend.activity.markAllSeen()
+    }
+
+    // The first device's page once there is one to show; before that, the
+    // page that pairs one. A device that is forgotten while its page is open
+    // hands over to the next one rather than leaving an empty page.
+    function settle() {
+        if (page === "device" && selected === null) {
+            if (devices.length > 0)
+                selectedId = devices[0].deviceId
+            else
+                page = "pair"
+        }
+    }
+
+    // A device that was not here before — one just paired — is what the
+    // user wants to see next, so its page opens by itself. Maze Connect's
+    // own only: KDE Connect's list empties and refills whenever kdeconnectd
+    // restarts, and that must not pull the window away from what is open.
+    property var knownIds: null
+    onDevicesChanged: {
+        const ids = devices.map(d => d.deviceId)
+        if (knownIds !== null) {
+            for (const d of devices) {
+                if (d.source === "maze" && knownIds.indexOf(d.deviceId) < 0) {
+                    openDevice(d.deviceId)
+                    break
+                }
+            }
+        }
+        knownIds = ids
+        settle()
+    }
+    Component.onCompleted: {
+        knownIds = devices.map(d => d.deviceId)
+        settle()
+    }
+
+    // ---- File pickers -----------------------------------------------------
+    // One of each, here, for every page. They used to live inside the device
+    // cards, which the dashboard rebuilt on every status refresh — every few
+    // seconds — so a picker opened from a card was destroyed with it before
+    // the user could choose anything, and "Send files" did nothing.
+
+    property string pickTarget: ""
+
+    function pickFiles(deviceId) {
+        pickTarget = deviceId
+        fileDialog.open()
+    }
+
+    function pickFolder(deviceId) {
+        pickTarget = deviceId
+        folderDialog.open()
+    }
+
+    function sendUrls(deviceId, urls) {
+        if (deviceId === "" || urls.length === 0)
+            return
+        const list = []
+        for (const u of urls)
+            list.push(u.toString())
+        Backend.sendFiles(deviceId, list)
+    }
+
+    FileDialog {
+        id: fileDialog
+        title: qsTr("Choose files to send")
+        fileMode: FileDialog.OpenFiles
+        onAccepted: root.sendUrls(root.pickTarget, selectedFiles)
+    }
+
+    FolderDialog {
+        id: folderDialog
+        title: qsTr("Choose a folder to send")
+        onAccepted: root.sendUrls(root.pickTarget, [selectedFolder])
+    }
+
+    // ---- Keys ---------------------------------------------------------------
 
     // Escape closes, as it does across the suite.
     Shortcut {
@@ -42,17 +182,21 @@ Window {
         onActivated: root.close()
     }
 
-    // Direct access to each page, so the sidebar is not the only way there.
-    Shortcut { sequence: "Ctrl+1"; onActivated: root.currentView = 0 }
-    Shortcut { sequence: "Ctrl+2"; onActivated: root.currentView = 1 }
-    Shortcut { sequence: "Ctrl+3"; onActivated: root.currentView = 2 }
-    Shortcut { sequence: "Ctrl+4"; onActivated: root.currentView = 3 }
-    Shortcut { sequence: "Ctrl+5"; onActivated: root.currentView = 4 }
-    Shortcut {
-        sequence: "Ctrl+6"
-        onActivated: { root.currentView = 5; Backend.activity.markAllSeen() }
+    // Ctrl+1…9 open the devices in sidebar order.
+    Repeater {
+        model: 9
+        Item {
+            id: slot
+            required property int index
+            Shortcut {
+                sequence: "Ctrl+" + (slot.index + 1)
+                onActivated: if (slot.index < root.devices.length)
+                                 root.openDevice(root.devices[slot.index].deviceId)
+            }
+        }
     }
-    Shortcut { sequence: "Ctrl+7"; onActivated: root.currentView = 6 }
+    Shortcut { sequence: "Ctrl+N"; onActivated: root.openPage("pair") }
+    Shortcut { sequence: "Ctrl+,"; onActivated: root.openPage("settings") }
 
     GlassPanel {
         id: glass
@@ -68,122 +212,210 @@ Window {
             topLeftRadius: Theme.radiusPanel
             bottomLeftRadius: Theme.radiusPanel
 
-            Column {
-                anchors.fill: parent
+            // The app, in one line: mark, name, and how many are linked.
+            Item {
+                id: brand
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
                 anchors.margins: 16
-                anchors.topMargin: 26
-                spacing: 6
+                anchors.topMargin: 22
+                height: 40
+
+                DragHandler {
+                    target: null
+                    onActiveChanged: if (active) root.startSystemMove()
+                }
 
                 Image {
+                    id: mark
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
                     source: Theme.logoPath
-                    width: 56
-                    height: 56
+                    width: 34
+                    height: 34
                     fillMode: Image.PreserveAspectFit
-                    anchors.horizontalCenter: parent.horizontalCenter
                     visible: status === Image.Ready
                 }
 
-                Item { width: 1; height: 10 }
+                Column {
+                    anchors.left: mark.visible ? mark.right : parent.left
+                    anchors.leftMargin: mark.visible ? 11 : 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
 
-                Text {
-                    text: qsTr("Maze Connect")
-                    color: Theme.text
-                    font.family: Theme.fontSans
-                    font.pixelSize: 14
-                    font.weight: Font.Bold
+                    Text {
+                        text: qsTr("Maze Connect")
+                        color: Theme.text
+                        font.family: Theme.fontSans
+                        font.pixelSize: 14
+                        font.weight: Font.Bold
+                    }
+                    Text {
+                        text: Backend.connectedCount > 0
+                              ? qsTr("%1 linked").arg(Backend.connectedCount)
+                              : qsTr("Nothing linked")
+                        color: Backend.connectedCount > 0 ? Theme.ok : Theme.faint
+                        font.family: Theme.fontMono
+                        font.pixelSize: 10
+                    }
+                }
+            }
+
+            SectionLabel {
+                id: devicesLabel
+                anchors.left: parent.left
+                anchors.top: brand.bottom
+                anchors.leftMargin: 20
+                anchors.topMargin: 26
+                text: qsTr("Your devices")
+            }
+
+            // The devices themselves. Scrolls on its own when there are more
+            // than fit; the app entries below stay put.
+            ListView {
+                id: deviceList
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: devicesLabel.bottom
+                anchors.bottom: appNav.top
+                anchors.margins: 10
+                anchors.topMargin: 10
+                anchors.bottomMargin: 12
+                clip: true
+                spacing: 4
+                boundsBehavior: Flickable.StopAtBounds
+                model: root.devices
+
+                delegate: DeviceNavItem {
+                    required property var modelData
+                    width: deviceList.width
+                    device: modelData
+                    current: root.page === "device" && root.selectedId === modelData.deviceId
+                    busy: Backend.transfers.activeCount >= 0
+                          ? Backend.transfers.activeCountFor(modelData.deviceId) : 0
+                    onClicked: root.openDevice(modelData.deviceId)
+                }
+
+                footer: Item {
+                    width: deviceList.width
+                    height: 52
+
+                    // "Add a device" sits right under the last one, where
+                    // the eye already is when the list ends.
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.topMargin: 4
+                        radius: 12
+                        color: root.page === "pair" ? Theme.navActive
+                             : addHover.hovered ? Theme.pill : "transparent"
+                        border.width: 1
+                        border.color: root.page === "pair" ? Theme.hairline : "transparent"
+
+                        Rectangle {
+                            id: addWell
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 36
+                            height: 36
+                            radius: 18
+                            color: "transparent"
+                            border.width: 1
+                            border.color: Theme.panelBorder
+                            MazeIcon {
+                                anchors.centerIn: parent
+                                width: 16
+                                height: 16
+                                name: "plus"
+                                color: Theme.dim
+                            }
+                        }
+                        Text {
+                            anchors.left: addWell.right
+                            anchors.leftMargin: 11
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("Pair a device")
+                            color: root.page === "pair" || addHover.hovered ? Theme.text : Theme.dim
+                            font.family: Theme.fontSans
+                            font.pixelSize: 13
+                        }
+                        // Devices nearby, waiting to be paired.
+                        Rectangle {
+                            readonly property int nearby: Math.max(0, Backend.devices.count - Backend.pairedCount)
+                            visible: nearby > 0
+                            anchors.right: parent.right
+                            anchors.rightMargin: 12
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(18, nearbyText.implicitWidth + 10)
+                            height: 18
+                            radius: 9
+                            color: Theme.pillHover
+                            Text {
+                                id: nearbyText
+                                anchors.centerIn: parent
+                                text: parent.nearby
+                                color: Theme.text
+                                font.family: Theme.fontMono
+                                font.pixelSize: 10
+                            }
+                        }
+
+                        HoverHandler { id: addHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: root.openPage("pair") }
+                    }
+                }
+            }
+
+            // Not about one device: the log and the app's own settings.
+            Column {
+                id: appNav
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: identity.top
+                anchors.margins: 10
+                anchors.bottomMargin: 14
+                spacing: 2
+
+                Rectangle {
+                    width: parent.width - 20
+                    height: 1
                     anchors.horizontalCenter: parent.horizontalCenter
+                    color: Theme.hairline
                 }
+                Item { width: 1; height: 8 }
 
-                Text {
-                    text: qsTr("for Maze Linux")
-                    color: Theme.faint
-                    font.family: Theme.fontSans
-                    font.pixelSize: 10
-                    anchors.horizontalCenter: parent.horizontalCenter
-                }
-
-                Text {
-                    text: Backend.connectedCount > 0
-                          ? qsTr("%1 linked").arg(Backend.connectedCount)
-                          : qsTr("Nothing linked")
-                    color: Backend.connectedCount > 0 ? Theme.ok : Theme.faint
-                    font.family: Theme.fontMono
-                    font.pixelSize: 10
-                    anchors.horizontalCenter: parent.horizontalCenter
-                }
-
-                Item { width: 1; height: 18 }
-
-                NavButton {
-                    icon: "dashboard"
-                    label: qsTr("Dashboard")
-                    current: root.currentView === 0
-                    onClicked: root.currentView = 0
-                }
-                NavButton {
-                    icon: "devices"
-                    label: qsTr("Devices")
-                    current: root.currentView === 1
-                    badge: Backend.pairedCount
-                    onClicked: root.currentView = 1
-                }
-                NavButton {
-                    icon: "transfers"
-                    label: qsTr("Transfers")
-                    current: root.currentView === 2
-                    badge: Backend.transfers.activeCount
-                    onClicked: root.currentView = 2
-                }
-                NavButton {
-                    icon: "commands"
-                    label: qsTr("Commands")
-                    current: root.currentView === 3
-                    badge: Backend.commands.length
-                    onClicked: root.currentView = 3
-                }
-                // No Maze AI page here on purpose: Maze AI has its own
-                // desktop application, and duplicating it would be a worse
-                // copy of something already installed. What this app adds is
-                // reaching that Ollama *from the phone* — the bridge stays,
-                // only the window is gone.
-                NavButton {
-                    icon: "guard"
-                    label: qsTr("Guard")
-                    current: root.currentView === 4
-                    onClicked: root.currentView = 4
-                }
                 NavButton {
                     icon: "activity"
                     label: qsTr("Activity")
-                    current: root.currentView === 5
+                    current: root.page === "activity"
                     badge: Backend.activity.unseen
-                    onClicked: {
-                        root.currentView = 5
-                        Backend.activity.markAllSeen()
-                    }
+                    onClicked: root.openPage("activity")
                 }
                 NavButton {
                     icon: "settings"
                     label: qsTr("Settings")
-                    current: root.currentView === 6
-                    onClicked: root.currentView = 6
+                    current: root.page === "settings"
+                    onClicked: root.openPage("settings")
                 }
             }
 
             // This machine's own fingerprint, always visible: it is what a
             // user reads out when someone asks them to confirm identity.
             Column {
+                id: identity
                 anchors.bottom: parent.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.margins: 16
+                anchors.margins: 20
+                anchors.bottomMargin: 18
                 spacing: 4
 
-                SectionLabel { text: qsTr("This device") }
+                SectionLabel { size: 9; text: qsTr("This device") }
 
                 Text {
                     text: Backend.shortFingerprint(Backend.fingerprint)
-                    color: Theme.dim
+                    color: Theme.faint
                     font.family: Theme.fontMono
                     font.pixelSize: 10
                     width: parent.width
@@ -207,31 +439,40 @@ Window {
                 id: titleBar
                 width: parent.width
                 window: root
-                title: [qsTr("Dashboard"), qsTr("Devices"), qsTr("Transfers"),
-                        qsTr("Commands"), qsTr("Guard"), qsTr("Activity"),
-                        qsTr("Settings")][root.currentView]
+                title: root.page === "pair" ? qsTr("Pair a device")
+                     : root.page === "activity" ? qsTr("Activity")
+                     : root.page === "settings" ? qsTr("Settings")
+                     : ""
                 subtitle: Backend.statusMessage
             }
 
             Item {
                 anchors.top: titleBar.bottom
-                anchors.topMargin: 8
+                anchors.topMargin: root.page === "device" ? -6 : 8
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
 
-                DashboardView {
+                // One page for whichever device is selected. It is not
+                // rebuilt when the device's reading changes — only its
+                // bindings move — so what is open on it (a folder being
+                // browsed, a tab) stays open.
+                DeviceView {
                     anchors.fill: parent
-                    visible: root.currentView === 0
-                    onOpenDevices: root.currentView = 1
+                    visible: root.page === "device" && root.selected !== null
+                    device: root.selected
+                    onPickFiles: (deviceId) => root.pickFiles(deviceId)
+                    onPickFolder: (deviceId) => root.pickFolder(deviceId)
                     onSendTextRequested: (deviceId, name) => sendText.show(deviceId, name)
+                    onDropped: (deviceId, urls) => root.sendUrls(deviceId, urls)
                 }
-                DevicesView { anchors.fill: parent; visible: root.currentView === 1 }
-                TransfersView { anchors.fill: parent; visible: root.currentView === 2 }
-                CommandsView { anchors.fill: parent; visible: root.currentView === 3 }
-                GuardView { anchors.fill: parent; visible: root.currentView === 4 }
-                ActivityView { anchors.fill: parent; visible: root.currentView === 5 }
-                SettingsView { anchors.fill: parent; visible: root.currentView === 6 }
+                PairView {
+                    anchors.fill: parent
+                    visible: root.page === "pair"
+                    onOpenDevice: (deviceId) => root.openDevice(deviceId)
+                }
+                ActivityView { anchors.fill: parent; visible: root.page === "activity" }
+                SettingsView { anchors.fill: parent; visible: root.page === "settings" }
             }
         }
     }

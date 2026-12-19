@@ -21,6 +21,8 @@ Item {
     property bool charging: false
     property bool dimmed: false
     property real thickness: 8
+    /// The word under the number. Too wide for a small gauge.
+    property bool caption: true
 
     implicitWidth: 112
     implicitHeight: 112
@@ -89,8 +91,8 @@ Item {
                 visible: root.charging && root.known
                 name: "bolt"
                 color: Theme.ok
-                width: 16
-                height: 16
+                width: Math.min(16, root.width * 0.18)
+                height: width
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
@@ -113,6 +115,7 @@ Item {
         }
 
         Text {
+            visible: root.caption
             anchors.horizontalCenter: parent.horizontalCenter
             text: !root.known ? qsTr("no reading")
                  : root.charging ? qsTr("charging")

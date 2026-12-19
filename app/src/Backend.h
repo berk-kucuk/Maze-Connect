@@ -210,6 +210,9 @@ public:
     /// the property holding this computer's own name, which hides the
     /// overload from QML — calling it there fails.)
     Q_INVOKABLE QString nameOf(const QString &deviceId) const { return deviceName(deviceId); }
+    /// A paired device's pinned key fingerprint, grouped for reading out —
+    /// shown on the device's page, where people check who they are linked to.
+    Q_INVOKABLE QString fingerprintOf(const QString &deviceId) const;
 
     QString remoteController() const { return m_remoteController; }
     QString remoteControlMode() const { return m_remoteControlMode; }

@@ -19,6 +19,16 @@ int TransferModel::activeCount() const {
     return active;
 }
 
+int TransferModel::activeCountFor(const QString &deviceId) const {
+    int active = 0;
+    for (const Row &row : m_rows) {
+        if (row.deviceId == deviceId && (row.state == Running || row.state == Waiting)) {
+            active += 1;
+        }
+    }
+    return active;
+}
+
 int TransferModel::indexOf(quint32 transferId) const {
     for (qsizetype i = 0; i < m_rows.size(); ++i) {
         if (m_rows[i].transferId == transferId) {

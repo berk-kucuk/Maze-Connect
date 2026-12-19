@@ -34,7 +34,6 @@ Item {
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
     TapHandler { onTapped: root.clicked() }
 
-    focus: true
     activeFocusOnTab: true
     Keys.onReturnPressed: root.clicked()
 

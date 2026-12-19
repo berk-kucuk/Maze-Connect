@@ -5,6 +5,7 @@
 
 #include "Autostart.h"
 #include "Backend.h"
+#include "Language.h"
 #include "SingleInstance.h"
 #include "Tray.h"
 #include "WindowEffects.h"
@@ -30,7 +31,12 @@ int main(int argc, char *argv[]) {
         return 0; // the running copy has been asked to show itself
     }
 
+    // Before anything builds a string: translations are loaded once.
+    auto *language = new Language(&app);
+    language->install(&app);
+
     QQmlApplicationEngine engine;
+    qmlRegisterSingletonInstance("MazeConnect.App", 1, 0, "Language", language);
 
     // Created here rather than by QML so networking is up before the first
     // frame, and so the QML engine never owns the object holding key

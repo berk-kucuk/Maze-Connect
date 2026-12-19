@@ -826,6 +826,11 @@ QString Backend::deviceName(const QString &deviceId) const {
 }
 
 
+QString Backend::fingerprintOf(const QString &deviceId) const {
+    const PairedDevice device = m_manager.store().deviceForId(deviceId);
+    return device.isValid() ? shortFingerprint(device.fingerprint()) : QString();
+}
+
 bool Backend::hasCapability(const QString &deviceId, const QString &capability) const {
     const Capability cap = capabilityFromName(capability);
     if (cap == Capability::None) {

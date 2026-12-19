@@ -54,6 +54,11 @@ public:
     int count() const { return static_cast<int>(m_rows.size()); }
     int activeCount() const;
 
+    /// Transfers running or waiting for an answer with one device — the
+    /// sidebar shows it beside that device. Read it alongside activeCount in
+    /// a binding: countChanged is what tells QML it may have moved.
+    Q_INVOKABLE int activeCountFor(const QString &deviceId) const;
+
     void started(quint32 transferId, const QString &deviceId, const QString &deviceName,
                  const QString &filename, qint64 totalBytes, bool incoming,
                  bool waiting = false);

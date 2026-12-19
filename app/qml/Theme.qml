@@ -56,7 +56,7 @@ QtObject {
     // ---- Metrics ---------------------------------------------------------
     readonly property int radiusPanel: 22
     readonly property int radiusPill: 10
-    readonly property int sidebarWidth: 210
+    readonly property int sidebarWidth: 236
     readonly property int unit: 8
     readonly property int gutter: 28
 

@@ -61,7 +61,6 @@ Item {
     HoverHandler { id: hover; enabled: root.enabled; cursorShape: Qt.PointingHandCursor }
     TapHandler { enabled: root.enabled; onTapped: root.clicked() }
 
-    focus: true
     activeFocusOnTab: root.enabled
     Keys.onReturnPressed: if (root.enabled) root.clicked()
     Keys.onSpacePressed: if (root.enabled) root.clicked()
